@@ -1688,7 +1688,7 @@ func applyClaudeHeadersWithNativeProfile(
 func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
-	return client.Do(req)
+	return client.Do(helps.WithInferenceEgress(req))
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing
