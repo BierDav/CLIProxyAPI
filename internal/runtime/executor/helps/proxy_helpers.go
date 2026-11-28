@@ -479,13 +479,16 @@ func unpooledTransport(build func() (*http.Transport, error)) *http.Transport {
 func buildPooledBaseTransport(proxyURL string) (*http.Transport, error) {
 	if strings.TrimSpace(proxyURL) == "" {
 		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			return base.Clone(), nil
+			return enableInferenceDial(base.Clone()), nil
 		}
 		return nil, fmt.Errorf("http.DefaultTransport is not *http.Transport")
 	}
-	tr, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+	tr, mode, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
 	if errBuild != nil {
 		return nil, errBuild
+	}
+	if mode == proxyutil.ModeDirect {
+		tr = enableInferenceDial(tr)
 	}
 	return tr, nil
 }
@@ -602,10 +605,13 @@ func effectiveProxyURL(ctx context.Context, cfg *config.Config, auth *cliproxyau
 // Returns:
 //   - *http.Transport: A configured transport, or nil if the proxy URL is invalid
 func buildProxyTransport(proxyURL string) *http.Transport {
-	transport, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
+	transport, mode, errBuild := proxyutil.BuildHTTPTransport(proxyURL)
 	if errBuild != nil {
 		log.Errorf("%v", errBuild)
 		return nil
+	}
+	if mode == proxyutil.ModeDirect {
+		transport = enableInferenceDial(transport)
 	}
 	return transport
 }
