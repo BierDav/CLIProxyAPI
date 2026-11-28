@@ -57,12 +57,12 @@ func (b *closeConnectionBody) Close() error {
 }
 
 func newUtlsRoundTripper(proxyURL string) *utlsRoundTripper {
-	var dialer proxy.Dialer = proxy.Direct
+	var dialer proxy.Dialer = directInferenceDialer
 	if proxyURL != "" {
 		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
 		if errBuild != nil {
 			log.Errorf("utls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
-		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
+		} else if mode == proxyutil.ModeProxy && proxyDialer != nil {
 			dialer = proxyDialer
 		}
 	}
@@ -335,12 +335,12 @@ func newClaudeCodeRoundTripper(proxyURL string) http.RoundTripper {
 // setting. It is shared by the cached transport and the per-credential pooled one so
 // both keep the same proxy semantics.
 func claudeCodeDialer(proxyURL string) proxy.Dialer {
-	var dialer proxy.Dialer = proxy.Direct
+	var dialer proxy.Dialer = directInferenceDialer
 	if proxyURL != "" {
 		proxyDialer, mode, errBuild := proxyutil.BuildDialer(proxyURL)
 		if errBuild != nil {
 			log.Errorf("claude tls: failed to configure proxy dialer for %q: %v", proxyutil.Redact(proxyURL), errBuild)
-		} else if mode != proxyutil.ModeInherit && proxyDialer != nil {
+		} else if mode == proxyutil.ModeProxy && proxyDialer != nil {
 			dialer = proxyDialer
 		}
 	}
@@ -507,7 +507,7 @@ func NewUtlsHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyau
 
 	var chromeRT http.RoundTripper = newUtlsRoundTripper(proxyURL)
 	var anthropicRT http.RoundTripper = cachedClaudeCodeRoundTripper(proxyURL)
-	var standardTransport http.RoundTripper = http.DefaultTransport
+	standardTransport := defaultInferenceTransport()
 	var anthropicFn, fallbackFn func() http.RoundTripper
 	if proxyURL != "" {
 		fallbackFn = func() http.RoundTripper {

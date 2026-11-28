@@ -46,3 +46,17 @@ paths = [
   "sdk/cliproxy/service_copilot_identity_test.go",
 ]
 tests = ["go test ./internal/auth/copilot/... ./internal/runtime/executor/helps/... ./sdk/cliproxy/ && go test ./internal/runtime/executor/ -run Copilot"]
+
+[[patch]]
+id = "ha-inference-egress"
+summary = "Label direct Claude and Codex inference dials for the platform drain fence"
+paths = [
+  "internal/runtime/executor/claude_executor_request.go",
+  "internal/runtime/executor/codex_executor_request.go",
+  "internal/runtime/executor/codex_websockets_connection.go",
+  "internal/runtime/executor/codex_inference_dial_linux_test.go",
+  "internal/runtime/executor/helps/inference_dial*.go",
+  "internal/runtime/executor/helps/proxy_helpers.go",
+  "internal/runtime/executor/helps/utls_client.go",
+]
+tests = ["go test ./internal/runtime/executor/..."]
