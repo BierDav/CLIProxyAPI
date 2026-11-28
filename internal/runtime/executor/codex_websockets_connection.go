@@ -38,6 +38,9 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if target, errParse := url.Parse(wsURL); errParse == nil {
+		ctx = helps.InferenceEgressContext(ctx, target)
+	}
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		cliproxyexecutor.MarkUpstreamAttempt(ctx)
@@ -262,10 +265,10 @@ func newProxyAwareWebsocketDialer(ctx context.Context, cfg *config.Config, auth 
 		Proxy:             http.ProxyFromEnvironment,
 		HandshakeTimeout:  codexResponsesWebsocketHandshakeTO,
 		EnableCompression: true,
-		NetDialContext: (&net.Dialer{
+		NetDialContext: helps.WithInferenceDial(&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}),
 	}
 
 	proxyURL := executionProxyURL(ctx, cfg, auth)

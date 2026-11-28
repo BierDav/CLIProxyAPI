@@ -331,6 +331,7 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 // doCodexRequest retries a rejected zstd body once without rerunning payload rules.
 func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
+	req = helps.WithInferenceEgress(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
 	resp, errDo := client.Do(req)
 	if errDo != nil {
