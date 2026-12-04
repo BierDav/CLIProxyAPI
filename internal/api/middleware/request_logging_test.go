@@ -511,6 +511,42 @@ func TestRequestLoggingMiddleware_ClientCancellationExclusion(t *testing.T) {
 		}
 	})
 
+	t.Run("client disconnect before any response is logged as 499 when request-log is true", func(t *testing.T) {
+		logsDir := t.TempDir()
+		logger := logging.NewFileRequestLogger(true, logsDir, "", 10)
+
+		router := gin.New()
+		router.Use(RequestLoggingMiddleware(logger))
+		router.POST("/v1beta/models/gemini-4-neon:streamGenerateContent", func(c *gin.Context) {
+			// The client hangs up while the handler still waits for the first upstream chunk.
+			ctx, cancel := context.WithCancel(c.Request.Context())
+			cancel()
+			c.Request = c.Request.WithContext(ctx)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", strings.NewReader(`{"contents":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(httptest.NewRecorder(), req)
+
+		entries, errRead := os.ReadDir(logsDir)
+		if errRead != nil {
+			t.Fatalf("read logs dir: %v", errRead)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 log file, got %v", entries)
+		}
+		if strings.HasPrefix(entries[0].Name(), "error-") {
+			t.Fatalf("client disconnect must not be logged as an error, got %s", entries[0].Name())
+		}
+		content, errReadFile := os.ReadFile(filepath.Join(logsDir, entries[0].Name()))
+		if errReadFile != nil {
+			t.Fatalf("read log: %v", errReadFile)
+		}
+		if !bytes.Contains(content, []byte("=== RESPONSE ===\nStatus: 499\n")) {
+			t.Fatalf("expected RESPONSE Status: 499 in log:\n%s", string(content))
+		}
+	})
+
 	t.Run("400 bad request creates error log when request-log is false", func(t *testing.T) {
 		logsDir := t.TempDir()
 		logger := logging.NewFileRequestLogger(false, logsDir, "", 10)

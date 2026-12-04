@@ -386,6 +386,11 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		} else {
 			finalStatusCode = 200
 		}
+		// A client that disconnects before any response was written never saw
+		// gin's implicit 200; record it as a client-closed request instead.
+		if !w.ResponseWriter.Written() && isContextCanceled(c) {
+			finalStatusCode = clienterror.StatusClientClosedRequest
+		}
 	}
 
 	var slicesAPIResponseError []*interfaces.ErrorMessage
