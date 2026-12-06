@@ -715,6 +715,9 @@ func IsV8ConfigLayout(root *yaml.Node) bool {
 	for _, shared := range []string{"api-keys", "plugins", "quota-exceeded", "routing", "client"} {
 		delete(sections, shared)
 	}
+	for _, shared := range forkSharedRoots {
+		delete(sections, shared)
+	}
 	for i := 0; i < len(root.Content); i += 2 {
 		if root.Content[i].Value == "server" {
 			server := root.Content[i+1]
@@ -749,6 +752,9 @@ func IsV8ConfigLayout(root *yaml.Node) bool {
 
 func v8AllowedRoots() map[string]bool {
 	allowed := map[string]bool{"models": true, "config-version": true, "api-keys": true, "plugins": true, "quota-exceeded": true, "client": true}
+	for _, root := range forkSharedRoots {
+		allowed[root] = true
+	}
 	for _, path := range v8Paths {
 		section, _, _ := strings.Cut(path.current, ".")
 		allowed[section] = true
