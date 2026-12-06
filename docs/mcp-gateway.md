@@ -190,10 +190,11 @@ under `/v8/management/mcp-gateway` (management key required):
 | `/connectors/mailbox/accounts/{alias}` | PUT, DELETE | Add, change or remove a mailbox. An empty password keeps the stored one. |
 
 OAuth and SSO redirects come back to `/mcp-gateway/callback`, which needs no
-management key: a single-use state that expires after 15 minutes authenticates
-it. Pending states live in the memory of the replica that started the link, so
-the callback must reach the same replica (the HA deployment routes to the
-active owner). Redirect URIs use `connectors.public-url`, or the origin of the
+management key: a state that expires after 15 minutes authenticates it. The
+state carries the pending link sealed with AES-GCM under a key derived from the
+management secret (`MANAGEMENT_PASSWORD`, or else the configured key hash), so
+the callback can reach any replica. Each replica accepts a state once. Redirect
+URIs use `connectors.public-url`, or the origin of the
 request that started the link.
 
 Linked accounts are written into the `mcp-gateway.connectors` section of the
@@ -251,7 +252,9 @@ matrix-mcp's `/setup`, sign in and paste the recovery key, then **Test** again.
 
 Enter the site. For sites that sign in through SSO (`typeoflogin` 2 or 3,
 for example FH OÖ's OIDC login) the page opens Moodle's mobile launch URL; after
-signing in, the browser tries to open `moodlemobile://token=…`, and that
+signing in, Moodle shows a page whose "launch the app" link points to
+`moodlemobile://token=…` (the launch URL sets `confirmed=1`; without it Moodle
+redirects to that address, which desktop browsers drop silently), and that link
 address is pasted back. The gateway checks its signature
 (`md5(wwwroot + passport)`) and keeps the web service token. Sites with
 password login accept username and password instead (the password is not
