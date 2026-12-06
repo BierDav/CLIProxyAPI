@@ -203,12 +203,16 @@ func TestGatewayRelaysProgress(t *testing.T) {
 
 	var mu sync.Mutex
 	got := map[string][]float64{}
+	// The client SDK hands notifications to the handler asynchronously, so
+	// they may arrive after the call returns; each one signals here.
+	arrived := make(chan struct{}, 16)
 	client := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "test"}, &mcp.ClientOptions{
 		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
 			mu.Lock()
-			defer mu.Unlock()
 			token := req.Params.ProgressToken.(string)
 			got[token] = append(got[token], req.Params.Progress)
+			mu.Unlock()
+			arrived <- struct{}{}
 		},
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -226,6 +230,13 @@ func TestGatewayRelaysProgress(t *testing.T) {
 		result, errCall := session.CallTool(ctx, params)
 		if errCall != nil || result.IsError {
 			t.Fatalf("%s progress call: %v %+v", upstream, errCall, result)
+		}
+	}
+	for received := 0; received < 6; received++ {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			received = 6
 		}
 	}
 	mu.Lock()
