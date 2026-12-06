@@ -1,6 +1,7 @@
 package mcpgateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,8 +14,10 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	log "github.com/sirupsen/logrus"
@@ -33,8 +36,8 @@ const (
 	// reconnectBackoff keeps background refreshes from retrying a failed
 	// upstream on every tools/list. Tool calls always try to connect.
 	reconnectBackoff = 5 * time.Second
-	// closeGrace is how long a retiring session may take to close before its
-	// stdio process is killed, and again before close gives up.
+	// closeGrace is how long a retiring connection may take to close before
+	// its stdio process is killed, and again before close gives up.
 	closeGrace = 2 * time.Second
 
 	stateIdle         = "idle"
@@ -44,7 +47,11 @@ const (
 	stateClosed       = "closed"
 )
 
-var errUpstreamClosed = errors.New("upstream removed from configuration")
+var (
+	errUpstreamClosed = errors.New("upstream removed from configuration")
+	errRefreshTimeout = errors.New("tools/list did not answer in time")
+	errSessionExpired = errors.New("the upstream session expired, so the call did not run; the next request reconnects")
+)
 
 // exposedTool is an upstream tool under its client-facing name.
 type exposedTool struct {
@@ -52,13 +59,17 @@ type exposedTool struct {
 	original string
 }
 
-// upstream is one configured MCP server. It connects lazily, caches the tool
-// list and reconnects on the next use after the session ends. A reload that
+// upstream is the connection to one MCP server and its raw tool cache. It is
+// shared by every configuration generation that reaches the server the same
+// way; filters and timeouts live in the per-generation entry. A reload that
 // changes how the server is reached replaces the whole upstream.
 type upstream struct {
-	id             string // spec.Name; never changes, so it is read without the lock
+	id             string
+	spec           upstreamSpec // connection settings; never changes
 	life           context.Context
 	cancel         context.CancelFunc
+	killCtx        context.Context // canceling it kills every stdio process
+	killAll        context.CancelFunc
 	redact         *redactor
 	transport      *http.Transport // nil for stdio
 	refreshSem     chan struct{}
@@ -67,18 +78,23 @@ type upstream struct {
 
 	flight singleflight.Group
 
+	// progress routes upstream progress notifications to the downstream
+	// request that caused them, by the token the gateway put on the call.
+	progress    sync.Map // string -> func(*mcp.ProgressNotificationParams)
+	progressSeq atomic.Uint64
+
 	mu             sync.Mutex
-	spec           upstreamSpec // guarded by mu after construction
-	toolTTL        time.Duration
 	session        *mcp.ClientSession
-	cmd            *exec.Cmd // process of the current stdio session
-	tools          []exposedTool
-	byName         map[string]string // exposed name -> upstream tool name
+	killSession    context.CancelFunc // kills the current session's stdio process
+	connectDone    chan struct{}      // closed when the connect in progress ends
+	tools          []exposedTool      // every tool; filters apply per generation
+	byName         map[string]string  // exposed name -> upstream tool name
 	toolsAt        time.Time
 	toolsStale     bool
 	discovered     bool // the first discovery has been attempted
 	refreshing     bool
 	state          string
+	protocol       string // revision negotiated by the current session
 	lastErr        string
 	lastErrAt      time.Time
 	lastConnected  time.Time
@@ -86,18 +102,20 @@ type upstream struct {
 	closed         bool
 }
 
-func newUpstream(spec upstreamSpec, toolTTL, connectTimeout time.Duration, refreshSem chan struct{}) *upstream {
+func newUpstream(spec upstreamSpec, connectTimeout time.Duration, refreshSem chan struct{}) *upstream {
 	life, cancel := context.WithCancel(context.Background())
+	killCtx, killAll := context.WithCancel(context.Background())
 	u := &upstream{
 		id:             spec.Name,
+		spec:           spec,
 		life:           life,
 		cancel:         cancel,
+		killCtx:        killCtx,
+		killAll:        killAll,
 		redact:         newRedactor(spec.secrets),
 		refreshSem:     refreshSem,
 		connectTimeout: connectTimeout,
 		now:            time.Now,
-		spec:           spec,
-		toolTTL:        toolTTL,
 		state:          stateIdle,
 	}
 	if spec.Transport != transportStdio {
@@ -113,19 +131,10 @@ func newUpstream(spec upstreamSpec, toolTTL, connectTimeout time.Duration, refre
 }
 
 // sameConnection reports whether two specs reach the same server the same way,
-// so a reload can keep the session and only update filters or timeouts.
+// so a reload can keep the connection.
 func sameConnection(a, b upstreamSpec) bool {
 	return a.Transport == b.Transport && a.URL == b.URL && a.Command == b.Command && a.InferenceEgress == b.InferenceEgress &&
 		reflect.DeepEqual(a.Headers, b.Headers) && reflect.DeepEqual(a.Args, b.Args) && reflect.DeepEqual(a.Env, b.Env)
-}
-
-// update applies a reload that kept the connection. Filters apply on the next
-// list or call without a refresh, because the cache holds every tool.
-func (u *upstream) update(spec upstreamSpec, toolTTL time.Duration) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	u.spec = spec
-	u.toolTTL = toolTTL
 }
 
 func (u *upstream) name() string { return u.id }
@@ -141,14 +150,16 @@ func (u *upstream) recordError(err error) {
 }
 
 // dropSession forgets s if it is still current, so the next use reconnects.
-func (u *upstream) dropSession(s *mcp.ClientSession, reason error) {
+// With kill set, its stdio process is killed too, which releases I/O blocked
+// on a server that stopped reading.
+func (u *upstream) dropSession(s *mcp.ClientSession, reason error, kill bool) {
 	u.mu.Lock()
 	if u.session != s {
 		u.mu.Unlock()
 		return
 	}
-	u.session = nil
-	u.cmd = nil
+	killSession := u.killSession
+	u.session, u.killSession = nil, nil
 	if !u.closed {
 		u.state = stateDisconnected
 		if reason != nil {
@@ -157,44 +168,57 @@ func (u *upstream) dropSession(s *mcp.ClientSession, reason error) {
 		}
 	}
 	u.mu.Unlock()
-	go func() { _ = s.Close() }()
+	if kill && killSession != nil {
+		killSession()
+	}
+	go func() {
+		_ = s.Close()
+		if killSession != nil {
+			killSession()
+		}
+	}()
 }
 
 // close retires the upstream. It cancels handshakes and calls in flight, then
-// closes the session; a stdio process that does not exit within closeGrace is
+// closes the session and waits for a connect in progress. A stdio process,
+// even one still initializing, that has not exited within closeGrace is
 // killed and reaped. close returns within about 2*closeGrace.
 func (u *upstream) close() {
 	u.cancel()
 	u.mu.Lock()
 	u.closed = true
 	u.state = stateClosed
-	session, cmd := u.session, u.cmd
-	u.session, u.cmd = nil, nil
+	session, connectDone := u.session, u.connectDone
+	u.session, u.killSession = nil, nil
 	u.mu.Unlock()
 	if u.transport != nil {
 		defer u.transport.CloseIdleConnections()
 	}
-	if session == nil {
-		return
-	}
+	defer u.killAll()
+
 	done := make(chan struct{})
 	go func() {
-		_ = session.Close()
-		close(done)
+		defer close(done)
+		if session != nil {
+			_ = session.Close()
+		}
+		if connectDone != nil {
+			<-connectDone
+		}
 	}()
 	select {
 	case <-done:
 		return
 	case <-time.After(closeGrace):
 	}
-	if cmd != nil && cmd.Process != nil {
+	if u.spec.Transport == transportStdio {
 		log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id}).Warn("mcp gateway: stdio upstream did not close in time; killing it")
-		_ = cmd.Process.Kill()
 	}
+	u.killAll()
 	select {
 	case <-done:
 	case <-time.After(closeGrace):
-		log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id}).Warn("mcp gateway: upstream session did not close in time")
+		log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id}).Warn("mcp gateway: upstream connection did not close in time")
 	}
 }
 
@@ -227,32 +251,67 @@ func (u *upstream) getSession(ctx context.Context) (*mcp.ClientSession, error) {
 
 // connect runs detached from any single caller so that one canceled request
 // does not abort a connection other requests are waiting for. Retiring the
-// upstream cancels it.
+// upstream cancels it and waits for it, so a stdio child started here is
+// always reaped before close returns.
 func (u *upstream) connect() (*mcp.ClientSession, error) {
 	u.mu.Lock()
 	if s := u.session; s != nil {
 		u.mu.Unlock()
 		return s, nil
 	}
-	spec := u.spec
+	if u.closed {
+		u.mu.Unlock()
+		return nil, errUpstreamClosed
+	}
+	done := make(chan struct{})
+	u.connectDone = done
 	u.mu.Unlock()
+	defer func() {
+		u.mu.Lock()
+		u.connectDone = nil
+		u.mu.Unlock()
+		close(done)
+	}()
 
-	transport, cmd, errTransport := u.newClientTransport(spec)
+	procCtx, killProc := context.WithCancel(u.killCtx)
+	transport, errTransport := u.newClientTransport(procCtx)
 	if errTransport != nil {
+		killProc()
 		u.recordAttemptError(errTransport)
 		return nil, errTransport
 	}
+	// The SDK client tries the 2026-07-28 server/discover first and falls back
+	// to the initialize handshake of 2025-03-26 through 2025-11-25. A legacy
+	// upstream gets one shared session per replica, never tied to a
+	// downstream client. It has no sampling or elicitation handler, so such
+	// server-to-client requests are answered with an error.
 	client := mcp.NewClient(&mcp.Implementation{Name: "cliproxy-mcp-gateway", Version: "1"}, &mcp.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
 			u.mu.Lock()
 			u.toolsStale = true
 			u.mu.Unlock()
 		},
+		// The SDK hands notifications to handlers asynchronously, so one
+		// can run after the result it preceded. HTTP upstreams therefore
+		// relay progress from the response stream itself (sseProgressTap);
+		// this handler covers stdio on a best-effort basis.
+		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
+			if req != nil && u.spec.Transport == transportStdio {
+				u.relayProgress(req.Params)
+			}
+		},
+		LoggingMessageHandler: func(_ context.Context, req *mcp.LoggingMessageRequest) {
+			if req != nil && req.Params != nil {
+				log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id, "level": req.Params.Level}).Debug(u.redact.text(fmt.Sprint(req.Params.Data)))
+			}
+		},
 	})
 	ctx, cancel := context.WithTimeout(u.life, u.connectTimeout)
 	defer cancel()
+	// On failure the SDK closes the transport, which waits for a stdio child.
 	session, errConnect := client.Connect(ctx, transport, nil)
 	if errConnect != nil {
+		killProc()
 		if u.life.Err() != nil {
 			return nil, errUpstreamClosed
 		}
@@ -264,15 +323,17 @@ func (u *upstream) connect() (*mcp.ClientSession, error) {
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
-		go func() { _ = session.Close() }()
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		killProc()
+		_ = session.Close()
 		return nil, errUpstreamClosed
 	}
 	u.session = session
-	u.cmd = cmd
+	u.killSession = killProc
 	u.state = stateConnected
+	u.protocol = ""
+	if result := session.InitializeResult(); result != nil {
+		u.protocol = result.ProtocolVersion
+	}
 	u.lastConnected = u.now()
 	// A new session may serve a different tool set.
 	u.toolsStale = true
@@ -283,10 +344,35 @@ func (u *upstream) connect() (*mcp.ClientSession, error) {
 		if errWait == nil {
 			errWait = errors.New("session ended")
 		}
-		u.dropSession(session, errWait)
+		u.dropSession(session, errWait, false)
 	}()
-	log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": spec.Name, "transport": spec.Transport}).Info("mcp gateway: upstream connected")
+	log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id, "transport": u.spec.Transport}).Info("mcp gateway: upstream connected")
 	return session, nil
+}
+
+// relayProgress forwards an upstream progress notification to the downstream
+// request that owns its token, if that request is still in flight.
+func (u *upstream) relayProgress(params *mcp.ProgressNotificationParams) {
+	if params == nil {
+		return
+	}
+	if relay, ok := u.progress.Load(fmt.Sprint(params.ProgressToken)); ok {
+		relay.(func(*mcp.ProgressNotificationParams))(params)
+	}
+}
+
+// relayProgressEvent handles one SSE event from an HTTP upstream.
+func (u *upstream) relayProgressEvent(data []byte) {
+	if !bytes.Contains(data, []byte(`"notifications/progress"`)) {
+		return
+	}
+	var msg struct {
+		Method string                          `json:"method"`
+		Params *mcp.ProgressNotificationParams `json:"params"`
+	}
+	if errUnmarshal := json.Unmarshal(data, &msg); errUnmarshal == nil && msg.Method == "notifications/progress" {
+		u.relayProgress(msg.Params)
+	}
 }
 
 func (u *upstream) recordAttemptError(err error) {
@@ -297,12 +383,12 @@ func (u *upstream) recordAttemptError(err error) {
 	log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.id}).Warnf("mcp gateway: upstream unavailable: %s", u.redact.error(err))
 }
 
-// listTools returns the tools the current filters expose. A cached list is
-// served at once and refreshed in the background when it is stale; only the
-// very first discovery waits, bounded by the connect timeout.
-func (u *upstream) listTools(ctx context.Context) []exposedTool {
+// listTools returns every cached tool. A cached list is served at once and
+// refreshed in the background when it is stale; only the very first
+// discovery waits, and never longer than the connect timeout plus the grace.
+func (u *upstream) listTools(ctx context.Context, ttl time.Duration) []exposedTool {
 	u.mu.Lock()
-	stale := u.toolsAt.IsZero() || u.toolsStale || u.now().Sub(u.toolsAt) >= u.toolTTL
+	stale := u.toolsAt.IsZero() || u.toolsStale || u.now().Sub(u.toolsAt) >= ttl
 	first := !u.discovered
 	backoff := u.session == nil && u.now().Sub(u.lastAttemptErr) < reconnectBackoff
 	u.mu.Unlock()
@@ -310,31 +396,28 @@ func (u *upstream) listTools(ctx context.Context) []exposedTool {
 	switch {
 	case stale && first:
 		ch := u.flight.DoChan("list", func() (any, error) { return nil, u.refreshTools() })
+		timer := time.NewTimer(u.connectTimeout + closeGrace)
+		defer timer.Stop()
 		select {
 		case <-ch:
 		case <-ctx.Done():
+		case <-timer.C:
 		}
 	case stale && !backoff:
 		u.refreshInBackground()
 	}
-	return u.visibleTools()
+	return u.cachedTools()
 }
 
-// visibleTools applies the current include and exclude lists to the cache.
-func (u *upstream) visibleTools() []exposedTool {
+func (u *upstream) cachedTools() []exposedTool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	out := make([]exposedTool, 0, len(u.tools))
-	for _, t := range u.tools {
-		if u.spec.toolVisible(t.original) {
-			out = append(out, t)
-		}
-	}
-	return out
+	return u.tools
 }
 
 // refreshInBackground starts one refresh, limited by the gateway-wide
-// semaphore so that many stale upstreams cannot pile up goroutines.
+// semaphore. refreshTools returns by its deadline even if the upstream's I/O
+// is stuck, so a slot is never held longer than that.
 func (u *upstream) refreshInBackground() {
 	u.mu.Lock()
 	if u.refreshing || u.closed {
@@ -355,11 +438,21 @@ func (u *upstream) refreshInBackground() {
 		case <-u.life.Done():
 			return
 		}
-		_, _, _ = u.flight.Do("list", func() (any, error) { return nil, u.refreshTools() })
+		ch := u.flight.DoChan("list", func() (any, error) { return nil, u.refreshTools() })
+		timer := time.NewTimer(u.connectTimeout + closeGrace)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+		case <-u.life.Done():
+		}
 	}()
 }
 
-// refreshTools fetches the full tool list. Filters are applied when serving.
+// refreshTools fetches the full tool list within the connect timeout. If the
+// upstream does not answer in time, the session is dropped and a stdio child
+// killed: a write blocked on a server that stopped reading ignores contexts
+// and would otherwise hold the SDK's write lock for good.
 func (u *upstream) refreshTools() error {
 	defer func() {
 		u.mu.Lock()
@@ -377,21 +470,59 @@ func (u *upstream) refreshTools() error {
 	u.toolsStale = false
 	u.mu.Unlock()
 
+	type listResult struct {
+		tools  []exposedTool
+		byName map[string]string
+		err    error
+	}
+	resultCh := make(chan listResult, 1)
+	go func(current *mcp.ClientSession) {
+		tools, byName, errList := u.fetchTools(ctx, current)
+		// tools/list is idempotent: if a legacy upstream forgot the session,
+		// re-initialize and list once more.
+		if errors.Is(errList, mcp.ErrSessionMissing) {
+			u.dropSession(current, errList, false)
+			if fresh, errSession := u.getSession(ctx); errSession == nil {
+				tools, byName, errList = u.fetchTools(ctx, fresh)
+			}
+		}
+		resultCh <- listResult{tools, byName, errList}
+	}(session)
+	var res listResult
+	select {
+	case res = <-resultCh:
+	case <-ctx.Done():
+		res.err = errRefreshTimeout
+		if u.life.Err() == nil {
+			u.dropSession(session, res.err, true)
+		}
+	}
+	if res.err != nil {
+		u.mu.Lock()
+		u.toolsStale = true
+		u.mu.Unlock()
+		if errors.Is(res.err, mcp.ErrConnectionClosed) || errors.Is(res.err, mcp.ErrSessionMissing) {
+			u.dropSession(session, res.err, false)
+		}
+		if u.life.Err() == nil {
+			u.recordError(res.err)
+		}
+		return res.err
+	}
+	u.mu.Lock()
+	u.tools = res.tools
+	u.byName = res.byName
+	u.toolsAt = u.now()
+	u.mu.Unlock()
+	return nil
+}
+
+func (u *upstream) fetchTools(ctx context.Context, session *mcp.ClientSession) ([]exposedTool, map[string]string, error) {
 	var tools []exposedTool
 	byName := make(map[string]string)
 	for tool, errTool := range session.Tools(ctx, nil) {
 		if errTool != nil {
-			errTool = fmt.Errorf("tools/list: %w", errTool)
-			if errors.Is(errTool, mcp.ErrConnectionClosed) || errors.Is(errTool, mcp.ErrSessionMissing) {
-				u.dropSession(session, errTool)
-			}
-			u.mu.Lock()
-			u.toolsStale = true
-			u.mu.Unlock()
-			if u.life.Err() == nil {
-				u.recordError(errTool)
-			}
-			return errTool
+			return nil, nil, fmt.Errorf("tools/list: %w", errTool)
 		}
 		if tool == nil {
 			continue
@@ -406,26 +537,23 @@ func (u *upstream) refreshTools() error {
 		byName[exposed] = tool.Name
 		tools = append(tools, exposedTool{tool: &clone, original: tool.Name})
 	}
-
-	u.mu.Lock()
-	u.tools = tools
-	u.byName = byName
-	u.toolsAt = u.now()
-	u.mu.Unlock()
-	return nil
+	return tools, byName, nil
 }
 
-// resolveTool maps an exposed name to the upstream tool name under the
-// current filters, refreshing the list once if the name is unknown (for
-// example after a reconnect).
-func (u *upstream) resolveTool(ctx context.Context, exposed string) (string, bool, error) {
-	if original, ok := u.lookupVisible(exposed); ok {
+// resolveTool maps an exposed name to the upstream tool name if visible
+// allows it, refreshing the list once if the name is unknown (for example
+// after a reconnect).
+func (u *upstream) resolveTool(ctx context.Context, exposed string, visible func(string) bool) (string, bool, error) {
+	lookup := func() (string, bool, bool) {
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		original, ok := u.byName[exposed]
+		return original, ok && visible(original), ok
+	}
+	if original, ok, _ := lookup(); ok {
 		return original, true, nil
 	}
-	u.mu.Lock()
-	_, known := u.byName[exposed]
-	u.mu.Unlock()
-	if known {
+	if _, _, known := lookup(); known {
 		// Cached but filtered out.
 		return "", false, nil
 	}
@@ -437,29 +565,17 @@ func (u *upstream) resolveTool(ctx context.Context, exposed string) (string, boo
 	case <-ctx.Done():
 		errRefresh = ctx.Err()
 	}
-	original, ok := u.lookupVisible(exposed)
+	original, ok, _ := lookup()
 	if !ok && errRefresh != nil {
 		return "", false, errRefresh
 	}
 	return original, ok, nil
 }
 
-func (u *upstream) lookupVisible(exposed string) (string, bool) {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	original, ok := u.byName[exposed]
-	if !ok || !u.spec.toolVisible(original) {
-		return "", false
-	}
-	return original, true
-}
-
-// callTool forwards a call. A session the upstream no longer knows is replaced
-// and the call retried once; the upstream never saw the first attempt.
-func (u *upstream) callTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	u.mu.Lock()
-	timeout := u.spec.Timeout
-	u.mu.Unlock()
+// callTool forwards a call. It is never retried: a session the upstream no
+// longer knows is dropped so that the next request re-initializes, and the
+// caller gets a tool error. onProgress, if set, receives the call's progress.
+func (u *upstream) callTool(ctx context.Context, params *mcp.CallToolParams, timeout time.Duration, onProgress func(*mcp.ProgressNotificationParams)) (*mcp.CallToolResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Retiring the upstream cancels calls in flight.
@@ -470,26 +586,59 @@ func (u *upstream) callTool(ctx context.Context, params *mcp.CallToolParams) (*m
 		ctx, cancelTimeout = context.WithTimeout(ctx, timeout)
 		defer cancelTimeout()
 	}
-	for attempt := 0; ; attempt++ {
-		session, errSession := u.getSession(ctx)
-		if errSession != nil {
-			return nil, errSession
+	if onProgress != nil {
+		token := fmt.Sprintf("cliproxy-%d", u.progressSeq.Add(1))
+		params.SetProgressToken(token)
+		u.progress.Store(token, onProgress)
+		defer u.progress.Delete(token)
+	}
+	session, errSession := u.getSession(ctx)
+	if errSession != nil {
+		return nil, errSession
+	}
+	result, errCall := session.CallTool(ctx, params)
+	if errCall == nil {
+		if result.IsError {
+			result = u.sanitizeErrorResult(result)
 		}
-		result, errCall := session.CallTool(ctx, params)
-		if errCall == nil {
-			return result, nil
+		return result, nil
+	}
+	if u.life.Err() != nil {
+		return nil, errUpstreamClosed
+	}
+	if errors.Is(errCall, mcp.ErrSessionMissing) {
+		u.dropSession(session, errCall, false)
+		return nil, errSessionExpired
+	}
+	if errors.Is(errCall, mcp.ErrConnectionClosed) {
+		u.dropSession(session, errCall, false)
+	}
+	return nil, errCall
+}
+
+// sanitizeErrorResult redacts an upstream error result. Error text often
+// carries request details such as the credentials the upstream was sent.
+// Text is redacted; structured content is redacted through its JSON form and
+// dropped if that fails; other content types are replaced by a note.
+func (u *upstream) sanitizeErrorResult(result *mcp.CallToolResult) *mcp.CallToolResult {
+	out := &mcp.CallToolResult{Meta: result.Meta, IsError: true}
+	for _, content := range result.Content {
+		switch c := content.(type) {
+		case *mcp.TextContent:
+			out.Content = append(out.Content, &mcp.TextContent{Text: u.redact.content(c.Text), Annotations: c.Annotations})
+		default:
+			out.Content = append(out.Content, &mcp.TextContent{Text: "[non-text error content removed]"})
 		}
-		if u.life.Err() != nil {
-			return nil, errUpstreamClosed
-		}
-		if errors.Is(errCall, mcp.ErrSessionMissing) || errors.Is(errCall, mcp.ErrConnectionClosed) {
-			u.dropSession(session, errCall)
-			if attempt == 0 && errors.Is(errCall, mcp.ErrSessionMissing) {
-				continue
+	}
+	if result.StructuredContent != nil {
+		if raw, errMarshal := json.Marshal(result.StructuredContent); errMarshal == nil {
+			var cleaned any
+			if errUnmarshal := json.Unmarshal([]byte(u.redact.content(string(raw))), &cleaned); errUnmarshal == nil {
+				out.StructuredContent = cleaned
 			}
 		}
-		return nil, errCall
 	}
+	return out
 }
 
 // status is the upstream's view for the management status endpoint.
@@ -497,6 +646,7 @@ type upstreamStatus struct {
 	Name            string     `json:"name"`
 	Transport       string     `json:"transport"`
 	State           string     `json:"state"`
+	Protocol        string     `json:"protocol,omitempty"`
 	ToolCount       int        `json:"tool_count"`
 	ToolsFetchedAt  *time.Time `json:"tools_fetched_at,omitempty"`
 	LastConnectedAt *time.Time `json:"last_connected_at,omitempty"`
@@ -511,15 +661,15 @@ func timePtr(t time.Time) *time.Time {
 	return &t
 }
 
-func (u *upstream) status() upstreamStatus {
-	visible := len(u.visibleTools())
+func (u *upstream) status(toolCount int) upstreamStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return upstreamStatus{
 		Name:            u.id,
 		Transport:       u.spec.Transport,
 		State:           u.state,
-		ToolCount:       visible,
+		Protocol:        u.protocol,
+		ToolCount:       toolCount,
 		ToolsFetchedAt:  timePtr(u.toolsAt),
 		LastConnectedAt: timePtr(u.lastConnected),
 		LastError:       u.lastErr,
@@ -527,43 +677,48 @@ func (u *upstream) status() upstreamStatus {
 	}
 }
 
-func (u *upstream) newClientTransport(spec upstreamSpec) (mcp.Transport, *exec.Cmd, error) {
+// newClientTransport builds the transport for one connection. A stdio child
+// is started with procCtx: canceling it kills the child, race-free with its
+// start, and the SDK's close reaps it.
+func (u *upstream) newClientTransport(procCtx context.Context) (mcp.Transport, error) {
+	spec := u.spec
 	switch spec.Transport {
 	case transportStreamableHTTP:
-		client, errClient := u.newHTTPClient(spec)
+		client, errClient := u.newHTTPClient()
 		if errClient != nil {
-			return nil, nil, errClient
+			return nil, errClient
 		}
-		return &mcp.StreamableClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil, nil
+		return &mcp.StreamableClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil
 	case transportSSE:
-		client, errClient := u.newHTTPClient(spec)
+		client, errClient := u.newHTTPClient()
 		if errClient != nil {
-			return nil, nil, errClient
+			return nil, errClient
 		}
-		return &mcp.SSEClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil, nil
+		return &mcp.SSEClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil
 	case transportStdio:
-		cmd := exec.Command(spec.Command, spec.Args...)
+		cmd := exec.CommandContext(procCtx, spec.Command, spec.Args...)
 		cmd.Env = append(os.Environ(), spec.Env...)
 		cmd.Stderr = &stderrLogger{upstream: spec.Name, redact: u.redact}
-		return &mcp.CommandTransport{Command: cmd, TerminateDuration: closeGrace}, cmd, nil
+		return &mcp.CommandTransport{Command: cmd, TerminateDuration: closeGrace}, nil
 	default:
-		return nil, nil, fmt.Errorf("unknown transport %q", spec.Transport)
+		return nil, fmt.Errorf("unknown transport %q", spec.Transport)
 	}
 }
 
 // newHTTPClient returns a client that only talks to the configured origin.
 // Only the dial is bounded; streams and calls are not.
-func (u *upstream) newHTTPClient(spec upstreamSpec) (*http.Client, error) {
-	parsed, errParse := url.Parse(spec.URL)
+func (u *upstream) newHTTPClient() (*http.Client, error) {
+	parsed, errParse := url.Parse(u.spec.URL)
 	if errParse != nil {
 		return nil, fmt.Errorf("invalid upstream url: %w", errParse)
 	}
 	return &http.Client{Transport: &upstreamRoundTripper{
 		base:      u.transport,
 		origin:    originOf(parsed),
-		headers:   spec.Headers,
-		inference: spec.InferenceEgress,
+		headers:   u.spec.Headers,
+		inference: u.spec.InferenceEgress,
 		life:      u.life,
+		onEvent:   u.relayProgressEvent,
 	}}, nil
 }
 
@@ -593,6 +748,7 @@ type upstreamRoundTripper struct {
 	headers   map[string]string
 	inference bool
 	life      context.Context
+	onEvent   func(data []byte) // sees each SSE event before the SDK does
 }
 
 func (t *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -633,8 +789,48 @@ func (t *upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		cancel()
 		return nil, errRoundTrip
 	}
-	resp.Body = &cancelOnClose{ReadCloser: resp.Body, release: func() { stop(); cancel() }}
+	body := resp.Body
+	if t.onEvent != nil && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		body = &sseTap{ReadCloser: body, onEvent: t.onEvent}
+	}
+	resp.Body = &cancelOnClose{ReadCloser: body, release: func() { stop(); cancel() }}
 	return resp, nil
+}
+
+// sseTap passes an SSE stream through unchanged and calls onEvent with the
+// data of every complete event before returning the bytes that complete it.
+// Events are therefore seen in stream order, ahead of any later event the
+// reader parses from the same read.
+type sseTap struct {
+	io.ReadCloser
+	onEvent func([]byte)
+	line    []byte
+	data    []byte
+}
+
+func (s *sseTap) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	for _, b := range p[:n] {
+		if b != '\n' {
+			s.line = append(s.line, b)
+			continue
+		}
+		line := bytes.TrimSuffix(s.line, []byte("\r"))
+		s.line = s.line[:0]
+		switch {
+		case len(line) == 0:
+			if len(s.data) > 0 {
+				s.onEvent(s.data)
+				s.data = nil
+			}
+		case bytes.HasPrefix(line, []byte("data:")):
+			if len(s.data) > 0 {
+				s.data = append(s.data, '\n')
+			}
+			s.data = append(s.data, bytes.TrimPrefix(bytes.TrimPrefix(line, []byte("data:")), []byte(" "))...)
+		}
+	}
+	return n, err
 }
 
 // cancelOnClose releases a request's lifecycle context with its body.

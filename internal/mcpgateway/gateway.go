@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -25,29 +26,61 @@ import (
 const maxBackgroundRefreshes = 4
 
 // generation is one applied configuration: the access policy and the
-// upstreams it governs. A request uses a single generation throughout.
+// upstreams it governs. It is immutable once published, and a request uses a
+// single generation throughout.
 type generation struct {
 	settings  settings
-	upstreams map[string]*upstream
+	upstreams map[string]*entry
 }
 
-func (gen *generation) allowedUpstreams(principal Principal) []*upstream {
-	out := make([]*upstream, 0, len(gen.upstreams))
-	for name, u := range gen.upstreams {
+// entry is an upstream as one generation sees it: the shared connection plus
+// this generation's filters and call timeout.
+type entry struct {
+	conn *upstream
+	spec upstreamSpec
+}
+
+func (e *entry) name() string { return e.conn.id }
+
+// tools returns the cached tools this generation's filters expose.
+func (e *entry) tools(ctx context.Context, ttl time.Duration) []exposedTool {
+	all := e.conn.listTools(ctx, ttl)
+	out := make([]exposedTool, 0, len(all))
+	for _, t := range all {
+		if e.spec.toolVisible(t.original) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (e *entry) visibleCount() int {
+	n := 0
+	for _, t := range e.conn.cachedTools() {
+		if e.spec.toolVisible(t.original) {
+			n++
+		}
+	}
+	return n
+}
+
+func (gen *generation) allowedUpstreams(principal Principal) []*entry {
+	out := make([]*entry, 0, len(gen.upstreams))
+	for name, e := range gen.upstreams {
 		if gen.settings.allows(principal, name) {
-			out = append(out, u)
+			out = append(out, e)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name() < out[j].name() })
 	return out
 }
 
-func (gen *generation) lookupUpstream(principal Principal, name string) (*upstream, bool) {
-	u, ok := gen.upstreams[name]
+func (gen *generation) lookupUpstream(principal Principal, name string) (*entry, bool) {
+	e, ok := gen.upstreams[name]
 	if !ok || !gen.settings.allows(principal, name) {
 		return nil, false
 	}
-	return u, true
+	return e, true
 }
 
 // Gateway holds the upstreams and serves the MCP endpoint.
@@ -70,7 +103,7 @@ func New(cfg config.MCPGatewayConfig, clientKeys []string) *Gateway {
 
 func newGateway(cfg config.MCPGatewayConfig, clientKeys []string, connectTimeout time.Duration) *Gateway {
 	g := &Gateway{
-		gen:            &generation{upstreams: map[string]*upstream{}},
+		gen:            &generation{upstreams: map[string]*entry{}},
 		connectTimeout: connectTimeout,
 		refreshSem:     make(chan struct{}, maxBackgroundRefreshes),
 	}
@@ -105,18 +138,21 @@ func (g *Gateway) Apply(cfg config.MCPGatewayConfig, clientKeys []string) {
 		g.mu.Unlock()
 		return
 	}
-	upstreams := make(map[string]*upstream, len(next.upstreams))
+	// Connections are shared across generations; filters and timeouts are
+	// not, so a request still on the old generation keeps the old ones.
+	upstreams := make(map[string]*entry, len(next.upstreams))
 	for _, spec := range next.upstreams {
-		if current, ok := g.gen.upstreams[spec.Name]; ok && sameConnection(current.spec, spec) {
-			current.update(spec, next.toolTTL)
-			upstreams[spec.Name] = current
-			continue
+		conn := (*upstream)(nil)
+		if current, ok := g.gen.upstreams[spec.Name]; ok && sameConnection(current.conn.spec, spec) {
+			conn = current.conn
+		} else {
+			conn = newUpstream(spec, g.connectTimeout, g.refreshSem)
 		}
-		upstreams[spec.Name] = newUpstream(spec, next.toolTTL, g.connectTimeout, g.refreshSem)
+		upstreams[spec.Name] = &entry{conn: conn, spec: spec}
 	}
 	for name, current := range g.gen.upstreams {
-		if upstreams[name] != current {
-			g.retire(current)
+		if next, ok := upstreams[name]; !ok || next.conn != current.conn {
+			g.retire(current.conn)
 		}
 	}
 	g.gen = &generation{settings: next, upstreams: upstreams}
@@ -141,10 +177,10 @@ func (g *Gateway) Close() {
 	g.mu.Lock()
 	if !g.closed {
 		g.closed = true
-		for _, u := range g.gen.upstreams {
-			g.retire(u)
+		for _, e := range g.gen.upstreams {
+			g.retire(e.conn)
 		}
-		g.gen = &generation{settings: g.gen.settings, upstreams: map[string]*upstream{}}
+		g.gen = &generation{settings: g.gen.settings, upstreams: map[string]*entry{}}
 	}
 	g.mu.Unlock()
 	g.retiring.Wait()
@@ -168,6 +204,11 @@ func (g *Gateway) Enabled() bool {
 
 type principalKey struct{}
 
+// ProtocolVersion is the only MCP revision /mcp serves: the stateless
+// 2026-07-28 revision, without initialize, protocol sessions, the standalone
+// GET stream or resumable streams.
+const ProtocolVersion = "2026-07-28"
+
 // ServeHTTP serves the MCP endpoint for an authenticated principal. An empty
 // key is rejected.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Principal) {
@@ -180,7 +221,56 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Pr
 		http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
 		return
 	}
+	if !rejectLegacyRequest(w, r) {
+		return
+	}
+	// Ask reverse proxies not to buffer the request-scoped SSE stream.
+	w.Header().Set("X-Accel-Buffering", "no")
 	g.handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
+}
+
+// rejectLegacyRequest answers requests from earlier revisions with a clear
+// error and reports whether r may proceed. The SDK enforces the rest of the
+// revision (per-request _meta, header and body agreement, no initialize).
+func rejectLegacyRequest(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		// No standalone GET stream and no session DELETE in 2026-07-28.
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSONRPCError(w, http.StatusMethodNotAllowed, jsonrpc.CodeInvalidRequest, "this MCP endpoint supports only POST (protocol revision "+ProtocolVersion+")", nil)
+		return false
+	}
+	if r.Header.Get("Mcp-Session-Id") != "" {
+		writeJSONRPCError(w, http.StatusBadRequest, jsonrpc.CodeInvalidRequest, "MCP protocol sessions are not supported; this endpoint serves only the stateless revision "+ProtocolVersion, nil)
+		return false
+	}
+	if r.Header.Get("Last-Event-ID") != "" {
+		writeJSONRPCError(w, http.StatusBadRequest, jsonrpc.CodeInvalidRequest, "resumable streams are not supported in protocol revision "+ProtocolVersion, nil)
+		return false
+	}
+	if requested := r.Header.Get("MCP-Protocol-Version"); requested != ProtocolVersion {
+		writeJSONRPCError(w, http.StatusBadRequest, mcp.CodeUnsupportedProtocolVersion,
+			fmt.Sprintf("unsupported protocol version %q: this endpoint serves only %s", requested, ProtocolVersion),
+			mcp.UnsupportedProtocolVersionData{Supported: []string{ProtocolVersion}, Requested: requested})
+		return false
+	}
+	return true
+}
+
+// writeJSONRPCError writes an error response without an id, as the transport
+// allows for errors raised before the request is parsed.
+func writeJSONRPCError(w http.ResponseWriter, status int, code int64, message string, data any) {
+	body := map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": code, "message": message}}
+	if data != nil {
+		body["error"].(map[string]any)["data"] = data
+	}
+	raw, errMarshal := json.Marshal(body)
+	if errMarshal != nil {
+		http.Error(w, message, status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
 }
 
 // serverFor builds the per-request server. Stateless mode gives every request
@@ -191,6 +281,8 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	gen := g.current()
 	server := mcp.NewServer(&mcp.Implementation{Name: "cliproxy-mcp-gateway", Version: "1"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		// The SDK then rejects every legacy call, initialize included.
+		SupportedProtocolVersions: []string{ProtocolVersion},
 	})
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -202,7 +294,7 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 				if !ok || call.Params == nil {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing tool call parameters"}
 				}
-				return callTool(ctx, gen, principal, call.Params)
+				return callTool(ctx, gen, principal, call.Params, call.Session)
 			}
 			return next(ctx, method, req)
 		}
@@ -217,11 +309,11 @@ func listTools(ctx context.Context, gen *generation, principal Principal) *mcp.L
 	upstreams := gen.allowedUpstreams(principal)
 	lists := make([][]exposedTool, len(upstreams))
 	var wg sync.WaitGroup
-	for i, u := range upstreams {
+	for i, e := range upstreams {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lists[i] = u.listTools(ctx)
+			lists[i] = e.tools(ctx, gen.settings.toolTTL)
 		}()
 	}
 	wg.Wait()
@@ -248,7 +340,7 @@ func unknownTool(name string) error {
 	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
 }
 
-func callTool(ctx context.Context, gen *generation, principal Principal, params *mcp.CallToolParamsRaw) (*mcp.CallToolResult, error) {
+func callTool(ctx context.Context, gen *generation, principal Principal, params *mcp.CallToolParamsRaw, downstream *mcp.ServerSession) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	upstreamName, _ := splitToolName(params.Name)
 	outcome := outcomeOK
@@ -263,13 +355,14 @@ func callTool(ctx context.Context, gen *generation, principal Principal, params 
 		}).Info("mcp tool call")
 	}()
 
-	u, ok := gen.lookupUpstream(principal, upstreamName)
+	e, ok := gen.lookupUpstream(principal, upstreamName)
 	if !ok {
 		// Unknown and forbidden upstreams look the same to the client.
 		outcome = outcomeUnknownTool
 		return nil, unknownTool(params.Name)
 	}
-	original, found, errResolve := u.resolveTool(ctx, params.Name)
+	u := e.conn
+	original, found, errResolve := u.resolveTool(ctx, params.Name, e.spec.toolVisible)
 	if errResolve != nil && !found {
 		outcome = classifyError(ctx, errResolve)
 		return u.errorResult(errResolve), nil
@@ -283,7 +376,17 @@ func callTool(ctx context.Context, gen *generation, principal Principal, params 
 	if len(params.Arguments) > 0 {
 		forward.Arguments = params.Arguments
 	}
-	result, errCall := u.callTool(ctx, forward)
+	// Relay the call's progress within this request's response stream, the
+	// only place 2026-07-28 allows it.
+	var onProgress func(*mcp.ProgressNotificationParams)
+	if token := params.GetProgressToken(); token != nil && downstream != nil {
+		onProgress = func(p *mcp.ProgressNotificationParams) {
+			_ = downstream.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+				ProgressToken: token, Progress: p.Progress, Total: p.Total, Message: u.redact.text(p.Message),
+			})
+		}
+	}
+	result, errCall := u.callTool(ctx, forward, e.spec.Timeout, onProgress)
 	if errCall != nil {
 		outcome = classifyError(ctx, errCall)
 		return u.errorResult(errCall), nil
@@ -332,6 +435,8 @@ func (u *upstream) errorResult(err error) *mcp.CallToolResult {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		text = fmt.Sprintf("MCP upstream %q did not answer in time", u.id)
+	case errors.Is(err, errSessionExpired):
+		text = fmt.Sprintf("MCP upstream %q: %s", u.id, errSessionExpired)
 	case errors.Is(err, errUpstreamClosed):
 		text = fmt.Sprintf("MCP upstream %q was removed from the configuration", u.id)
 	case errors.As(err, &wireErr):
@@ -367,8 +472,8 @@ func (g *Gateway) Status() Status {
 	gen, closed := g.gen, g.closed
 	g.mu.RUnlock()
 	out := Status{Enabled: gen.settings.enabled && !closed, ToolCacheTTL: gen.settings.toolTTL.String(), Upstreams: []upstreamStatus{}}
-	for _, u := range gen.upstreams {
-		out.Upstreams = append(out.Upstreams, u.status())
+	for _, e := range gen.upstreams {
+		out.Upstreams = append(out.Upstreams, e.conn.status(e.visibleCount()))
 	}
 	sort.Slice(out.Upstreams, func(i, j int) bool { return out.Upstreams[i].Name < out.Upstreams[j].Name })
 	return out
