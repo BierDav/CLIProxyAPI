@@ -225,6 +225,9 @@ func googleSpec(g config.MCPGoogleConnector, clientID, clientSecret, stateDir st
 	}
 	spec.secrets = appendSecret(spec.secrets, account.RefreshToken)
 	spec.fingerprint = fingerprint(creds)
+	// workspace-mcp in single-user mode still lists user_google_email as a
+	// required argument. The gateway fills it in, so clients never ask for it.
+	spec.fixedArgs = map[string]string{"user_google_email": account.Email}
 	file := filepath.Join(dir, workspaceCredentialName(account.Email))
 	spec.prepare = func() error {
 		data, errMarshal := json.Marshal(creds)

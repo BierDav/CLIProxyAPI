@@ -48,6 +48,9 @@ func (g *Gateway) CallUpstreamTool(ctx context.Context, name, tool string, args 
 	if args == nil {
 		args = map[string]any{}
 	}
+	for k, v := range e.spec.fixedArgs {
+		args[k] = v
+	}
 	result, err := e.conn.callTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args}, e.spec.Timeout, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s", e.conn.redact.error(err))

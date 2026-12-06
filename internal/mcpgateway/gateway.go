@@ -48,6 +48,7 @@ func (e *entry) tools(ctx context.Context, ttl time.Duration) []exposedTool {
 	out := make([]exposedTool, 0, len(all))
 	for _, t := range all {
 		if e.spec.toolVisible(t.original) {
+			t.tool = withoutFixedArgs(t.tool, e.spec.fixedArgs)
 			out = append(out, t)
 		}
 	}
@@ -376,8 +377,8 @@ func callTool(ctx context.Context, gen *generation, principal Principal, params 
 	}
 
 	forward := &mcp.CallToolParams{Meta: forwardableMeta(params.Meta), Name: original}
-	if len(params.Arguments) > 0 {
-		forward.Arguments = params.Arguments
+	if args := withFixedArgs(params.Arguments, e.spec.fixedArgs); len(args) > 0 {
+		forward.Arguments = args
 	}
 	// Relay the call's progress within this request's response stream, the
 	// only place 2026-07-28 allows it.

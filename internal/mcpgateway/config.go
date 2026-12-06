@@ -47,6 +47,9 @@ type upstreamSpec struct {
 	prepare func() error
 	// native builds the in-process server of a "native" upstream.
 	native func() *mcp.Server
+	// fixedArgs are arguments the gateway fills in on every call and hides
+	// from the exposed input schemas (see fixedargs.go).
+	fixedArgs map[string]string
 }
 
 // settings is the validated gateway configuration.

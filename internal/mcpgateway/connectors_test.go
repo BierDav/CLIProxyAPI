@@ -67,6 +67,9 @@ func TestGoogleConnectorWritesWorkspaceCredentials(t *testing.T) {
 	if !slices.Contains(spec.Exclude, "start_google_auth") {
 		t.Fatalf("exclude = %v, want start_google_auth hidden", spec.Exclude)
 	}
+	if spec.fixedArgs["user_google_email"] != "me+x@gmail.com" {
+		t.Fatalf("fixed args = %v", spec.fixedArgs)
+	}
 	credsDir := envValue(spec, "WORKSPACE_MCP_CREDENTIALS_DIR")
 	if credsDir != filepath.Join(dir, ConnectorGoogle) || envValue(spec, "USER_GOOGLE_EMAIL") != "me+x@gmail.com" {
 		t.Fatalf("env = %v", spec.Env)
