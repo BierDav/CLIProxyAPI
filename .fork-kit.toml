@@ -60,3 +60,14 @@ paths = [
   "internal/runtime/executor/helps/utls_client.go",
 ]
 tests = ["go test ./internal/runtime/executor/..."]
+
+[[patch]]
+id = "mcp-gateway"
+summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers behind client API keys"
+paths = [
+  "internal/mcpgateway/**",
+  "internal/api/server_mcp_gateway*.go",
+  "internal/config/mcp_gateway.go",
+  "docs/mcp-gateway.md",
+]
+tests = ["go test ./internal/mcpgateway/... && go test ./internal/api/ -run MCPGateway"]
