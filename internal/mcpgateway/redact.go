@@ -8,7 +8,9 @@ import (
 
 const (
 	redacted = "[REDACTED]"
-	// minSecretLength skips values too short to redact without mangling text.
+	// minSecretLength is the shortest configured value redacted as plain text.
+	// Configuration refuses shorter header credentials; shorter URL and env
+	// values are not collected (URLs are stripped of credentials anyway).
 	minSecretLength = 4
 	maxErrorText    = 300
 )
@@ -23,7 +25,7 @@ func newRedactor(secrets []string) *redactor {
 	r := &redactor{}
 	seen := make(map[string]bool)
 	for _, secret := range secrets {
-		if len(secret) < minSecretLength || seen[secret] {
+		if secret == "" || seen[secret] {
 			continue
 		}
 		seen[secret] = true
@@ -34,18 +36,22 @@ func newRedactor(secrets []string) *redactor {
 }
 
 // text returns s without secrets, URL userinfo, query strings or fragments,
-// shortened to a bounded length.
+// shortened to a bounded length. It is for error text.
 func (r *redactor) text(s string) string {
+	s = r.content(s)
+	if len(s) > maxErrorText {
+		s = s[:maxErrorText] + "..."
+	}
+	return s
+}
+
+// content is text without shortening, for tool result content.
+func (r *redactor) content(s string) string {
 	s = stripURLCredentials(s)
 	if r != nil {
 		for _, secret := range r.secrets {
-			if secret != "" {
-				s = strings.ReplaceAll(s, secret, redacted)
-			}
+			s = strings.ReplaceAll(s, secret, redacted)
 		}
-	}
-	if len(s) > maxErrorText {
-		s = s[:maxErrorText] + "..."
 	}
 	return s
 }

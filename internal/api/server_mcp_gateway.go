@@ -39,13 +39,26 @@ func (s *Server) mcpGatewayEnabled(c *gin.Context) {
 	}
 }
 
-func (s *Server) applyMCPGatewayConfig(cfg *config.Config) {
+// mcpPolicyPublishHook lets tests pause between publishing the access
+// configuration and the MCP policy. It is nil in production.
+var mcpPolicyPublishHook func()
+
+// applyAccessAndMCPConfig publishes the client API keys and the MCP policy as
+// one step. Concurrent reloads are serialized, so the two can never end up on
+// different configurations. Between the two statements a request may see the
+// new keys with the old policy; the policy denies config keys it does not
+// know, so that window fails closed.
+func (s *Server) applyAccessAndMCPConfig(oldCfg, cfg *config.Config) bool {
+	s.mcpPolicyMu.Lock()
+	defer s.mcpPolicyMu.Unlock()
+	applied := s.applyAccessConfig(oldCfg, cfg)
+	if mcpPolicyPublishHook != nil {
+		mcpPolicyPublishHook()
+	}
 	if s.mcpGateway != nil && cfg != nil {
-		// The policy carries the API keys of the same generation, so a key
-		// the access manager already accepts but this policy does not know
-		// is denied until this call publishes the matching allowlist.
 		s.mcpGateway.Apply(cfg.MCPGateway, cfg.APIKeys)
 	}
+	return applied
 }
 
 func (s *Server) closeMCPGateway() {
