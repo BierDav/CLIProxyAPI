@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
@@ -38,6 +39,14 @@ type upstreamSpec struct {
 	// secrets are the resolved values that must never reach logs, status or
 	// clients: header values, env values and URL credentials.
 	secrets []string
+	// fingerprint covers inputs that are not part of the fields above, such
+	// as a connector's generated files; a change reconnects the upstream.
+	fingerprint string
+	// prepare, if set, runs before every start of a stdio server, for
+	// example to write the credential files a connector generates.
+	prepare func() error
+	// native builds the in-process server of a "native" upstream.
+	native func() *mcp.Server
 }
 
 // settings is the validated gateway configuration.
@@ -200,6 +209,7 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 	out.toolTTL = ttl
 
 	seen := make(map[string]bool)
+	var specs []upstreamSpec
 	for _, raw := range cfg.Upstreams {
 		if raw.Disabled {
 			continue
@@ -209,6 +219,11 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 			errs = append(errs, errSpec)
 			continue
 		}
+		specs = append(specs, spec)
+	}
+	connectors, connectorErrs := connectorSpecs(cfg.Connectors)
+	errs = append(errs, connectorErrs...)
+	for _, spec := range append(specs, connectors...) {
 		folded := strings.ToLower(spec.Name)
 		if seen[folded] {
 			errs = append(errs, fmt.Errorf("duplicate upstream name %q", spec.Name))

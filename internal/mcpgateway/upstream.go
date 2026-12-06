@@ -118,7 +118,7 @@ func newUpstream(spec upstreamSpec, connectTimeout time.Duration, refreshSem cha
 		now:            time.Now,
 		state:          stateIdle,
 	}
-	if spec.Transport != transportStdio {
+	if spec.Transport == transportStreamableHTTP || spec.Transport == transportSSE {
 		u.transport = http.DefaultTransport.(*http.Transport).Clone()
 		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		if spec.InferenceEgress {
@@ -133,7 +133,7 @@ func newUpstream(spec upstreamSpec, connectTimeout time.Duration, refreshSem cha
 // sameConnection reports whether two specs reach the same server the same way,
 // so a reload can keep the connection.
 func sameConnection(a, b upstreamSpec) bool {
-	return a.Transport == b.Transport && a.URL == b.URL && a.Command == b.Command && a.InferenceEgress == b.InferenceEgress &&
+	return a.Transport == b.Transport && a.URL == b.URL && a.Command == b.Command && a.InferenceEgress == b.InferenceEgress && a.fingerprint == b.fingerprint &&
 		reflect.DeepEqual(a.Headers, b.Headers) && reflect.DeepEqual(a.Args, b.Args) && reflect.DeepEqual(a.Env, b.Env)
 }
 
@@ -296,7 +296,7 @@ func (u *upstream) connect() (*mcp.ClientSession, error) {
 		// relay progress from the response stream itself (sseProgressTap);
 		// this handler covers stdio on a best-effort basis.
 		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
-			if req != nil && u.spec.Transport == transportStdio {
+			if req != nil && (u.spec.Transport == transportStdio || u.spec.Transport == transportNative) {
 				u.relayProgress(req.Params)
 			}
 		},
@@ -695,7 +695,18 @@ func (u *upstream) newClientTransport(procCtx context.Context) (mcp.Transport, e
 			return nil, errClient
 		}
 		return &mcp.SSEClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil
+	case transportNative:
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, errServe := spec.native().Connect(procCtx, serverTransport, nil); errServe != nil {
+			return nil, fmt.Errorf("start native server: %w", errServe)
+		}
+		return clientTransport, nil
 	case transportStdio:
+		if spec.prepare != nil {
+			if errPrepare := spec.prepare(); errPrepare != nil {
+				return nil, fmt.Errorf("prepare server files: %w", errPrepare)
+			}
+		}
 		cmd := exec.CommandContext(procCtx, spec.Command, spec.Args...)
 		cmd.Env = append(os.Environ(), spec.Env...)
 		cmd.Stderr = &stderrLogger{upstream: spec.Name, redact: u.redact}

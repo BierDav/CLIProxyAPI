@@ -1432,6 +1432,17 @@ observability:
 #   keys:
 #     - api-key: "your-api-key-1"
 #       upstreams: ["docs"]
+#   # Built-in connectors. Link their accounts on /mcp-gateway.html (management
+#   # key required); the page writes the account fields below.
+#   connectors:
+#     public-url: "https://admin.example.com"   # host of the page, for sign-in redirects
+#     google:                                   # Gmail, Calendar, Contacts (workspace-mcp)
+#       client-id: "${GOOGLE_OAUTH_CLIENT_ID}"
+#       client-secret: "${GOOGLE_OAUTH_CLIENT_SECRET}"
+#     matrix:                                   # proxies a matrix-mcp deployment
+#       url: "https://matrix-mcp.example.com/mcp"
+#       homeserver: "https://matrix.example.com"
+#     # mailbox: IMAP and JMAP accounts (mailbox-mcp); moodle: one Moodle site.
 
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
 # Build Go examples with go build -buildmode=c-shared for the target GOOS/GOARCH.
