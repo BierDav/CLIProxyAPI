@@ -114,6 +114,9 @@ func newGateway(cfg config.MCPGatewayConfig, clientKeys []string, connectTimeout
 		// public Host header, which this check would reject. Validate the
 		// public Host and Origin at the ingress instead.
 		DisableLocalhostProtection: true,
+		// A client cancels a request by closing its response stream; pass
+		// that on so the upstream call stops too.
+		PropagateRequestCancellation: true,
 	})
 	g.Apply(cfg, clientKeys)
 	return g
@@ -399,7 +402,7 @@ func callTool(ctx context.Context, gen *generation, principal Principal, params 
 
 // forwardableMeta drops the keys that belong to the downstream connection:
 // reserved protocol keys (the upstream session negotiates its own) and the
-// progress token (progress is not relayed).
+// progress token (the gateway relays progress under the client's own token).
 func forwardableMeta(meta mcp.Meta) mcp.Meta {
 	var out mcp.Meta
 	for key, value := range meta {
