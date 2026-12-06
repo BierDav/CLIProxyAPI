@@ -63,9 +63,11 @@ tests = ["go test ./internal/runtime/executor/..."]
 
 [[patch]]
 id = "mcp-gateway"
-summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers behind client API keys"
+summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers behind client API keys, with built-in connectors and a page to link their accounts"
 paths = [
   "internal/mcpgateway/**",
+  "internal/api/handlers/management/mcp_gateway.go",
+  "Dockerfile",
   "internal/api/server_mcp_gateway*.go",
   "internal/api/server.go",
   "internal/api/server_management.go",
