@@ -1403,6 +1403,34 @@ observability:
     enable: false
     addr: "127.0.0.1:8316"
 
+# MCP gateway (fork patch, see docs/mcp-gateway.md). Serves one MCP endpoint at
+# /mcp (Streamable HTTP, stateless) that aggregates the tools of the upstreams
+# below. Clients authenticate with a client API key, as for /v1. Tools appear as
+# "<upstream>__<tool>". Header and env values may reference environment
+# variables as ${NAME}; keep tokens out of this file.
+# mcp-gateway:
+#   enabled: false
+#   tool-cache-ttl: "5m"              # also refreshed on tools/list_changed
+#   upstreams:
+#     - name: "docs"                  # letters, digits and '-', at most 32
+#       transport: "streamable-http"  # streamable-http (default), sse or stdio
+#       url: "https://mcp.example.com/mcp"
+#       headers:
+#         Authorization: "Bearer ${DOCS_MCP_TOKEN}"
+#       exclude-tools: ["delete_page"]
+#       timeout: "60s"                # per tool call; empty means no limit
+#     - name: "local"
+#       transport: "stdio"
+#       command: "/usr/local/bin/some-mcp-server"
+#       args: ["--read-only"]
+#       env:
+#         SOME_TOKEN: "${SOME_MCP_TOKEN}"
+#       include-tools: ["search"]
+#   # Optional per-key allowlist. A key that is not listed sees every upstream.
+#   keys:
+#     - api-key: "your-api-key-1"
+#       upstreams: ["docs"]
+
 # Standard dynamic library plugins are trusted in-process code. They are disabled by default.
 # Build Go examples with go build -buildmode=c-shared for the target GOOS/GOARCH.
 # Other languages can implement the same C ABI and JSON method protocol.
