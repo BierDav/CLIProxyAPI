@@ -200,6 +200,9 @@ func TestMoodleSSOLink(t *testing.T) {
 	}
 	launch, _ := url.Parse(out["url"].(string))
 	passport := launch.Query().Get("passport")
+	if launch.Query().Get("confirmed") != "1" || launch.Query().Get("urlscheme") != "moodlemobile" {
+		t.Fatalf("launch URL = %s", launch)
+	}
 	sum := md5.Sum([]byte(site.URL + passport))
 	callback := "moodlemobile://token=" + base64.StdEncoding.EncodeToString([]byte(hex.EncodeToString(sum[:])+":::ws-token:::private"))
 
@@ -209,12 +212,7 @@ func TestMoodleSSOLink(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("forged callback: %d %s", rec.Code, rec.Body)
 	}
-	// The failed attempt consumed the state; start again.
-	_, out = do(t, h, http.MethodPost, ManagementPrefix+"/connectors/moodle/link", map[string]string{"site": site.URL})
-	launch, _ = url.Parse(out["url"].(string))
-	passport = launch.Query().Get("passport")
-	sum = md5.Sum([]byte(site.URL + passport))
-	callback = "moodlemobile://token=" + base64.StdEncoding.EncodeToString([]byte(hex.EncodeToString(sum[:])+":::ws-token:::private"))
+	// The state survives a wrongly pasted address.
 	rec, out = do(t, h, http.MethodPost, ManagementPrefix+"/connectors/moodle/token", map[string]string{"site": site.URL, "state": out["state"].(string), "callback_url": callback})
 	if rec.Code != http.StatusOK || out["full_name"] != "Me Student" {
 		t.Fatalf("token: %d %v", rec.Code, out)
@@ -282,5 +280,56 @@ func TestMoodleTokenFromCallbackVariants(t *testing.T) {
 		if got, err := moodleTokenFromCallback(cb, "https://m.example.edu/", "pp"); err != nil || got != "tok" {
 			t.Fatalf("%s: %q %v", cb, got, err)
 		}
+	}
+}
+
+type keyedStore struct {
+	memoryStore
+	key []byte
+}
+
+func (s *keyedStore) MCPGatewayLinkKey() []byte { return s.key }
+
+// A sign-in started on one replica finishes on another that shares the key,
+// and only once per replica.
+func TestPendingLinkStateAcrossReplicas(t *testing.T) {
+	gw := newGateway(config.MCPGatewayConfig{}, nil, time.Second)
+	t.Cleanup(gw.Close)
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	a := NewLinker(gw, &keyedStore{key: []byte("shared")})
+	b := NewLinker(gw, &keyedStore{key: []byte("shared")})
+	other := NewLinker(gw, &keyedStore{key: []byte("different")})
+	unkeyed := NewLinker(gw, &memoryStore{})
+	for _, l := range []*Linker{a, b, other, unkeyed} {
+		l.now = clock
+	}
+
+	state := a.addPending(pendingLink{Kind: "google", Verifier: "v", RedirectURI: "https://x/cb"})
+	if strings.Contains(state, "https") || strings.Contains(state, "google") {
+		t.Fatalf("state is not sealed: %s", state)
+	}
+	if _, ok := other.takePending(state); ok {
+		t.Fatal("a replica with another key opened the state")
+	}
+	if _, ok := unkeyed.takePending(state); ok {
+		t.Fatal("a linker without the key opened the state")
+	}
+	p, ok := b.takePending(state)
+	if !ok || p.Kind != "google" || p.Verifier != "v" || p.RedirectURI != "https://x/cb" {
+		t.Fatalf("other replica: %+v %v", p, ok)
+	}
+	if _, ok = b.takePending(state); ok {
+		t.Fatal("state accepted twice")
+	}
+	tampered := []byte(a.addPending(pendingLink{Kind: "moodle"}))
+	tampered[len(tampered)-3] ^= 1
+	if _, ok = b.takePending(string(tampered)); ok {
+		t.Fatal("tampered state accepted")
+	}
+	expiring := a.addPending(pendingLink{Kind: "matrix"})
+	now = now.Add(pendingLinkTTL + time.Second)
+	if _, ok = b.takePending(expiring); ok {
+		t.Fatal("expired state accepted")
 	}
 }

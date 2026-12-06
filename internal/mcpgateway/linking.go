@@ -2,6 +2,9 @@ package mcpgateway
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
@@ -33,7 +36,7 @@ const (
 	// required).
 	ManagementPrefix = "/v8/management/mcp-gateway"
 	// CallbackPath receives OAuth and SSO redirects. It needs no management
-	// key; a pending link's single-use state authenticates it.
+	// key; a pending link's sealed state authenticates it.
 	CallbackPath = "/mcp-gateway/callback"
 	// PagePath serves the gateway page.
 	PagePath = "/mcp-gateway.html"
@@ -67,21 +70,41 @@ type Linker struct {
 	googleTokenURL    string
 	googleUserinfoURL string
 
-	mu      sync.Mutex
-	pending map[string]pendingLink
+	// stateKey seals pending links into their state parameter, so a sign-in
+	// started on one replica can finish on another.
+	stateKey cipher.AEAD
+	mu       sync.Mutex
+	used     map[string]time.Time
 }
 
+// pendingLink is a sign-in in progress. It travels sealed in the state
+// parameter instead of living in one replica's memory.
 type pendingLink struct {
-	kind        string
-	verifier    string
-	redirectURI string
-	deviceID    string
-	homeserver  string
-	expires     time.Time
+	Kind        string `json:"k"`
+	Verifier    string `json:"v,omitempty"`
+	RedirectURI string `json:"r,omitempty"`
+	DeviceID    string `json:"d,omitempty"`
+	Homeserver  string `json:"h,omitempty"`
+	Expires     int64  `json:"e"`
+}
+
+// LinkKeySource is implemented by a ConfigStore that can provide a secret
+// shared by all replicas (derived from the management secret). Without it the
+// Linker uses a random key, and sign-ins must finish on the replica that
+// started them.
+type LinkKeySource interface {
+	MCPGatewayLinkKey() []byte
 }
 
 // NewLinker returns the linking API for gw, storing accounts in store.
 func NewLinker(gw *Gateway, store ConfigStore) *Linker {
+	var secret []byte
+	if source, ok := store.(LinkKeySource); ok {
+		secret = source.MCPGatewayLinkKey()
+	}
+	if len(secret) == 0 {
+		secret = []byte(randomToken(32))
+	}
 	return &Linker{
 		gw:                gw,
 		store:             store,
@@ -90,8 +113,24 @@ func NewLinker(gw *Gateway, store ConfigStore) *Linker {
 		googleAuthURL:     "https://accounts.google.com/o/oauth2/v2/auth",
 		googleTokenURL:    googleTokenURI,
 		googleUserinfoURL: "https://openidconnect.googleapis.com/v1/userinfo",
-		pending:           map[string]pendingLink{},
+		stateKey:          newStateKey(secret),
+		used:              map[string]time.Time{},
 	}
+}
+
+// newStateKey derives the AES-256-GCM key that seals pending links.
+func newStateKey(secret []byte) cipher.AEAD {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("cliproxy mcp-gateway link state v1"))
+	block, err := aes.NewCipher(mac.Sum(nil))
+	if err != nil {
+		panic(fmt.Sprintf("mcp gateway: link state key: %v", err))
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(fmt.Sprintf("mcp gateway: link state key: %v", err))
+	}
+	return aead
 }
 
 // Routes are the management routes: method and path under ManagementPrefix.
@@ -213,29 +252,61 @@ func publicBase(cfg config.MCPGatewayConfig, r *http.Request) string {
 	return scheme + "://" + host
 }
 
+// addPending seals p into an opaque state that expires after pendingLinkTTL.
 func (l *Linker) addPending(p pendingLink) string {
-	state := randomToken(32)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	for key, old := range l.pending {
-		if now.After(old.expires) {
-			delete(l.pending, key)
-		}
+	p.Expires = l.now().Add(pendingLinkTTL).Unix()
+	plain, err := json.Marshal(p)
+	if err != nil {
+		panic(fmt.Sprintf("mcp gateway: encode link state: %v", err))
 	}
-	p.expires = now.Add(pendingLinkTTL)
-	l.pending[state] = p
-	return state
+	nonce := make([]byte, l.stateKey.NonceSize())
+	if _, err = rand.Read(nonce); err != nil {
+		panic(fmt.Sprintf("mcp gateway: no randomness: %v", err))
+	}
+	return base64.RawURLEncoding.EncodeToString(l.stateKey.Seal(nonce, nonce, plain, nil))
 }
 
-func (l *Linker) takePending(state string) (pendingLink, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	p, ok := l.pending[state]
-	delete(l.pending, state)
-	if !ok || l.now().After(p.expires) {
+// openPending opens a state from addPending on any replica, without using it
+// up.
+func (l *Linker) openPending(state string) (pendingLink, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(state)
+	size := l.stateKey.NonceSize()
+	if err != nil || len(raw) < size {
 		return pendingLink{}, false
 	}
+	plain, err := l.stateKey.Open(nil, raw[:size], raw[size:], nil)
+	if err != nil {
+		return pendingLink{}, false
+	}
+	var p pendingLink
+	if err = json.Unmarshal(plain, &p); err != nil {
+		return pendingLink{}, false
+	}
+	if l.now().After(time.Unix(p.Expires, 0)) {
+		return pendingLink{}, false
+	}
+	return p, true
+}
+
+// takePending opens a state like openPending and uses it up. A replica accepts
+// each state once; the identity providers' codes are single-use as well.
+func (l *Linker) takePending(state string) (pendingLink, bool) {
+	p, ok := l.openPending(state)
+	if !ok {
+		return pendingLink{}, false
+	}
+	now, expires := l.now(), time.Unix(p.Expires, 0)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key, until := range l.used {
+		if now.After(until) {
+			delete(l.used, key)
+		}
+	}
+	if _, seen := l.used[state]; seen {
+		return pendingLink{}, false
+	}
+	l.used[state] = expires
 	return p, true
 }
 
@@ -527,7 +598,7 @@ func (l *Linker) startGoogle(w http.ResponseWriter, r *http.Request) error {
 	}
 	redirect := publicBase(cfg, r) + CallbackPath
 	verifier := randomToken(48)
-	state := l.addPending(pendingLink{kind: "google", verifier: verifier, redirectURI: redirect})
+	state := l.addPending(pendingLink{Kind: "google", Verifier: verifier, RedirectURI: redirect})
 	q := url.Values{
 		"client_id":              {clientID},
 		"redirect_uri":           {redirect},
@@ -564,9 +635,9 @@ func (l *Linker) finishGoogle(ctx context.Context, p pendingLink, q url.Values) 
 		"code":          {code},
 		"client_id":     {clientID},
 		"client_secret": {clientSecret},
-		"redirect_uri":  {p.redirectURI},
+		"redirect_uri":  {p.RedirectURI},
 		"grant_type":    {"authorization_code"},
-		"code_verifier": {p.verifier},
+		"code_verifier": {p.Verifier},
 	}
 	if err := l.doJSON(ctx, http.MethodPost, l.googleTokenURL, "", form, nil, &token); err != nil {
 		return fmt.Errorf("exchange the Google code: %w", err)
@@ -619,7 +690,7 @@ func (l *Linker) startMatrix(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	redirect := publicBase(cfg, r) + CallbackPath
-	state := l.addPending(pendingLink{kind: "matrix", deviceID: deviceID, homeserver: homeserver})
+	state := l.addPending(pendingLink{Kind: "matrix", DeviceID: deviceID, Homeserver: homeserver})
 	target := homeserver + "/_matrix/client/v3/login/sso/redirect?redirectUrl=" + url.QueryEscape(redirect+"?state="+state)
 	writeJSON(w, http.StatusOK, map[string]string{"url": target, "device_id": deviceID})
 	return nil
@@ -661,12 +732,12 @@ func (l *Linker) finishMatrix(ctx context.Context, p pendingLink, q url.Values) 
 	previous := l.store.MCPGatewayConfig().Connectors.Matrix.Account
 	if previous != nil {
 		// A new login on the same device replaces the old session.
-		l.matrixLogout(ctx, p.homeserver, previous.AccessToken)
+		l.matrixLogout(ctx, p.Homeserver, previous.AccessToken)
 	}
 	body := map[string]any{
 		"type":                        "m.login.token",
 		"token":                       loginToken,
-		"device_id":                   p.deviceID,
+		"device_id":                   p.DeviceID,
 		"initial_device_display_name": "matrix-mcp (CLIProxyAPI MCP gateway)",
 	}
 	var login struct {
@@ -674,14 +745,14 @@ func (l *Linker) finishMatrix(ctx context.Context, p pendingLink, q url.Values) 
 		UserID      string `json:"user_id"`
 		DeviceID    string `json:"device_id"`
 	}
-	if err := l.doJSON(ctx, http.MethodPost, p.homeserver+"/_matrix/client/v3/login", "", nil, body, &login); err != nil {
+	if err := l.doJSON(ctx, http.MethodPost, p.Homeserver+"/_matrix/client/v3/login", "", nil, body, &login); err != nil {
 		return fmt.Errorf("log in to the homeserver: %w", err)
 	}
 	if login.AccessToken == "" {
 		return errors.New("the homeserver returned no access token")
 	}
-	if login.DeviceID != p.deviceID {
-		log.WithField("component", "mcp-gateway").Warnf("mcp gateway: homeserver assigned device %s instead of matrix-mcp's %s", login.DeviceID, p.deviceID)
+	if login.DeviceID != p.DeviceID {
+		log.WithField("component", "mcp-gateway").Warnf("mcp gateway: homeserver assigned device %s instead of matrix-mcp's %s", login.DeviceID, p.DeviceID)
 	}
 	return l.store.UpdateMCPGateway(ctx, func(cfg *config.MCPGatewayConfig) error {
 		cfg.Connectors.Matrix.Account = &config.MCPMatrixAccount{
@@ -758,8 +829,11 @@ func (l *Linker) startMoodle(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	passport := randomToken(16)
-	state := l.addPending(pendingLink{kind: "moodle", verifier: passport, homeserver: site})
-	q := url.Values{"service": {"moodle_mobile_app"}, "passport": {passport}, "urlscheme": {"moodlemobile"}}
+	state := l.addPending(pendingLink{Kind: "moodle", Verifier: passport, Homeserver: site})
+	// confirmed=1 makes Moodle show a page with a "launch the app" link to
+	// moodlemobile://token=… instead of redirecting there, which desktop
+	// browsers drop silently. The user copies that link's address.
+	q := url.Values{"service": {"moodle_mobile_app"}, "passport": {passport}, "urlscheme": {"moodlemobile"}, "confirmed": {"1"}}
 	writeJSON(w, http.StatusOK, map[string]any{"mode": "sso", "site": site, "site_name": conf.SiteName, "url": conf.LaunchURL + "?" + q.Encode(), "state": state})
 	return nil
 }
@@ -786,15 +860,17 @@ func (l *Linker) saveMoodleToken(w http.ResponseWriter, r *http.Request) error {
 	token := strings.TrimSpace(body.Token)
 	switch {
 	case strings.TrimSpace(body.CallbackURL) != "":
-		p, ok := l.takePending(body.State)
-		if !ok || p.kind != "moodle" || p.homeserver != site {
+		// The state is not used up here: the request already needs the
+		// management key, and a wrongly pasted address can be corrected.
+		p, ok := l.openPending(body.State)
+		if !ok || p.Kind != "moodle" || p.Homeserver != site {
 			return badRequest("the Moodle sign-in expired; start it again")
 		}
 		conf, errConf := l.moodlePublicConfig(ctx, site)
 		if errConf != nil {
 			return errConf
 		}
-		token, err = moodleTokenFromCallback(body.CallbackURL, conf.WWWRoot, p.verifier)
+		token, err = moodleTokenFromCallback(body.CallbackURL, conf.WWWRoot, p.Verifier)
 		if err != nil {
 			return err
 		}
@@ -954,7 +1030,7 @@ func (l *Linker) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
-	switch p.kind {
+	switch p.Kind {
 	case "google":
 		err = l.finishGoogle(r.Context(), p, q)
 	case "matrix":
@@ -963,12 +1039,12 @@ func (l *Linker) callback(w http.ResponseWriter, r *http.Request) {
 		err = errors.New("unexpected sign-in")
 	}
 	if err != nil {
-		log.WithFields(log.Fields{"component": "mcp-gateway", "connector": p.kind}).Warnf("mcp gateway: linking failed: %v", err)
+		log.WithFields(log.Fields{"component": "mcp-gateway", "connector": p.Kind}).Warnf("mcp gateway: linking failed: %v", err)
 		writeCallbackPage(w, http.StatusBadGateway, "Linking failed: "+err.Error())
 		return
 	}
-	log.WithFields(log.Fields{"component": "mcp-gateway", "connector": p.kind}).Info("mcp gateway: account linked")
-	http.Redirect(w, r, PagePath+"?linked="+url.QueryEscape(p.kind), http.StatusFound)
+	log.WithFields(log.Fields{"component": "mcp-gateway", "connector": p.Kind}).Info("mcp gateway: account linked")
+	http.Redirect(w, r, PagePath+"?linked="+url.QueryEscape(p.Kind), http.StatusFound)
 }
 
 func writeCallbackPage(w http.ResponseWriter, status int, message string) {
