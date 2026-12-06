@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -65,6 +66,33 @@ func (s *Server) closeMCPGateway() {
 	if s.mcpGateway != nil {
 		s.mcpGateway.Close()
 	}
+}
+
+// registerMCPGatewayManagementRoutes serves the gateway page, its linking API
+// under /v8/management/mcp-gateway (management key required) and the OAuth
+// callback (authenticated by its single-use state instead).
+func (s *Server) registerMCPGatewayManagementRoutes() {
+	if s.mcpGateway == nil || s.mgmt == nil {
+		return
+	}
+	handler := gin.WrapH(mcpgateway.NewLinker(s.mcpGateway, s.mgmt).Handler())
+	available := s.managementAvailabilityMiddleware()
+	s.engine.GET(mcpgateway.PagePath, available, gin.WrapF(mcpgateway.ServePage))
+	s.engine.GET(mcpgateway.CallbackPath, available, handler)
+	for _, route := range mcpgateway.Routes {
+		s.engine.Handle(route[0], mcpgateway.ManagementPrefix+ginPath(route[1]), available, s.mgmt.Middleware(), handler)
+	}
+}
+
+// ginPath turns "{name}" path parameters into gin's ":name".
+func ginPath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+			parts[i] = ":" + strings.Trim(part, "{}")
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status.

@@ -301,3 +301,54 @@ func TestMCPGatewayOverlappingReloadsKeepAccessAndPolicyTogether(t *testing.T) {
 		t.Fatalf("key-b after both reloads: status %d, sees %v", code, sees)
 	}
 }
+
+func TestMCPGatewayPageAndLinkingRoutes(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-password")
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"test-key"}}}
+	s := newTestServerWithConfig(t, cfg)
+	t.Cleanup(s.closeMCPGateway)
+	if err := os.WriteFile(s.configFilePath, []byte("api-keys:\n  - test-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	serve := func(method, path, key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:1234"
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		rec := httptest.NewRecorder()
+		s.engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	page := serve(http.MethodGet, "/mcp-gateway.html", "", "")
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "MCP Gateway") {
+		t.Fatalf("page = %d", page.Code)
+	}
+	if got := serve(http.MethodGet, "/v8/management/mcp-gateway/connectors", "", "").Code; got != http.StatusUnauthorized {
+		t.Fatalf("connectors without management key = %d, want 401", got)
+	}
+	if got := serve(http.MethodGet, "/v8/management/mcp-gateway/connectors", "test-key", "").Code; got != http.StatusUnauthorized {
+		t.Fatalf("connectors with a client key = %d, want 401", got)
+	}
+	if got := serve(http.MethodGet, "/mcp-gateway/callback?state=nope", "", ""); got.Code != http.StatusBadRequest {
+		t.Fatalf("callback with unknown state = %d, want 400", got.Code)
+	}
+
+	body := `{"provider":"jmap","email":"me@example.com","host":"mail.example.com","password":"jmap-secret-1"}`
+	if rec := serve(http.MethodPut, "/v8/management/mcp-gateway/connectors/mailbox/accounts/stalwart", "test-password", body); rec.Code != http.StatusOK {
+		t.Fatalf("put mailbox = %d: %s", rec.Code, rec.Body)
+	}
+	saved, err := proxyconfig.LoadConfig(s.configFilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accounts := saved.MCPGateway.Connectors.Mailbox.Accounts; len(accounts) != 1 || accounts[0].Password != "jmap-secret-1" {
+		t.Fatalf("saved accounts = %+v", accounts)
+	}
+	rec := serve(http.MethodGet, "/v8/management/mcp-gateway/connectors", "test-password", "")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "jmap-secret-1") || !strings.Contains(rec.Body.String(), `"alias":"stalwart"`) {
+		t.Fatalf("connectors = %d %s", rec.Code, rec.Body)
+	}
+}

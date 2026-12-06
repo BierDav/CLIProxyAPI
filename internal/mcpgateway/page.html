@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Gateway</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #16181d; --muted: #5d6470; --line: #dde1e7;
+  --accent: #2456d6; --accent-text: #ffffff; --ok: #1d7a46; --warn: #a15c00; --err: #b3261e; --chip: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111317; --card: #1a1d23; --text: #e8eaee; --muted: #9aa1ad; --line: #2c313a;
+    --accent: #6f9bff; --accent-text: #0b0d10; --ok: #5cc98b; --warn: #e7a64a; --err: #ff8a80; --chip: #242831;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 920px; margin: 0 auto; padding: 24px 16px 64px; }
+h1 { font-size: 1.5rem; margin: 0 0 4px; }
+h2 { font-size: 1.1rem; margin: 0; }
+p { margin: 6px 0; }
+.muted { color: var(--muted); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 16px; }
+.head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; margin-top: 10px; }
+label { display: flex; flex-direction: column; gap: 3px; font-size: 0.85rem; color: var(--muted); flex: 1 1 200px; }
+label.check { flex-direction: row; align-items: center; flex: 0 0 auto; color: var(--text); }
+input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; width: 100%; min-width: 0; }
+input[type=checkbox] { width: auto; }
+button { font: inherit; border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
+button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+button.danger { color: var(--err); }
+button:disabled { opacity: 0.5; cursor: default; }
+.pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 0.8rem; background: var(--chip); }
+.pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.err { color: var(--err); }
+.tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.tools code { font-size: 0.75rem; background: var(--chip); padding: 1px 6px; border-radius: 5px; }
+details summary { cursor: pointer; color: var(--muted); margin-top: 8px; }
+pre { white-space: pre-wrap; word-break: break-word; background: var(--chip); padding: 8px; border-radius: 8px; font-size: 0.8rem; max-height: 280px; overflow: auto; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }
+td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+#toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; display: none; }
+.hidden { display: none !important; }
+ol { padding-left: 20px; margin: 6px 0; }
+a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>MCP Gateway</h1>
+  <p class="muted">Link the accounts the gateway serves at <code>/mcp</code>. Credentials are stored in the proxy configuration and never sent to clients.</p>
+
+  <section class="card" id="keyCard">
+    <div class="row">
+      <label>Management key<input id="key" type="password" autocomplete="current-password"></label>
+      <button class="primary" id="saveKey">Connect</button>
+    </div>
+  </section>
+
+  <div id="app" class="hidden">
+    <section class="card">
+      <div class="head"><h2>Gateway</h2><span id="gwState" class="pill"></span></div>
+      <div class="row">
+        <label class="check"><input type="checkbox" id="gwEnabled"> Serve <code>/mcp</code></label>
+        <label>Public URL of this page's host (for sign-in redirects)<input id="publicUrl" placeholder="https://admin.example.com"></label>
+        <button id="saveGateway">Save</button>
+      </div>
+    </section>
+
+    <section class="card" id="google">
+      <div class="head"><h2>Google: Gmail, Calendar, Contacts</h2><span class="pill" data-state></span></div>
+      <p class="muted">Runs workspace-mcp for one Google account. Needs a Google OAuth client of type "Web application" with the redirect URI <code data-redirect></code>. Set the app to "In production" or its tokens expire after 7 days.</p>
+      <div class="row">
+        <label>OAuth client ID<input data-f="client_id"></label>
+        <label>OAuth client secret<input data-f="client_secret" type="password" placeholder="unchanged"></label>
+        <button data-act="save">Save client</button>
+      </div>
+      <p data-account></p>
+      <div class="row">
+        <button class="primary" data-act="link">Link Google account</button>
+        <button data-act="test">Test</button>
+        <label class="check"><input type="checkbox" data-f="disabled"> Disabled</label>
+        <button class="danger" data-act="unlink">Unlink</button>
+      </div>
+      <div data-tools></div>
+    </section>
+
+    <section class="card" id="mailbox">
+      <div class="head"><h2>Mailboxes (IMAP and JMAP)</h2><span class="pill" data-state></span></div>
+      <p class="muted">Runs mailbox-mcp. Use an app password where the provider offers one.</p>
+      <table><thead><tr><th>Alias</th><th>Account</th><th>Guards</th><th></th></tr></thead><tbody data-list></tbody></table>
+      <details data-form-wrap><summary>Add or change a mailbox</summary>
+        <div class="row">
+          <label>Alias<input data-m="alias" placeholder="stalwart"></label>
+          <label>Provider<select data-m="provider"><option value="jmap">JMAP</option><option value="imap">IMAP</option></select></label>
+          <label>Email<input data-m="email" type="email"></label>
+        </div>
+        <div class="row">
+          <label>Host<input data-m="host" placeholder="mail.example.com"></label>
+          <label data-imap>IMAP port<input data-m="port" type="number" placeholder="993"></label>
+          <label data-imap>SMTP host<input data-m="smtp_host"></label>
+          <label data-imap>SMTP port<input data-m="smtp_port" type="number" placeholder="587"></label>
+          <label data-jmap>Session URL (optional)<input data-m="session_url" placeholder="https://host/.well-known/jmap"></label>
+        </div>
+        <div class="row">
+          <label>Username (default: email)<input data-m="username"></label>
+          <label>Password<input data-m="password" type="password" placeholder="unchanged when editing" autocomplete="new-password"></label>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" data-m="read_only"> Read only</label>
+          <label class="check"><input type="checkbox" data-m="drafts_only"> Drafts only</label>
+          <label>Allowed recipients (comma separated, optional)<input data-m="allowed_recipients" placeholder="@example.com, friend@example.org"></label>
+          <label>Daily send limit<input data-m="daily_send_limit" type="number" placeholder="100"></label>
+        </div>
+        <div class="row"><button class="primary" data-act="saveMailbox">Save mailbox</button></div>
+      </details>
+      <div class="row">
+        <button data-act="test">Test</button>
+        <label class="check"><input type="checkbox" data-f="disabled"> Disabled</label>
+      </div>
+      <div data-tools></div>
+    </section>
+
+    <section class="card" id="matrix">
+      <div class="head"><h2>Matrix (including encrypted rooms)</h2><span class="pill" data-state></span></div>
+      <p class="muted">Proxies matrix-mcp. Linking signs in through your homeserver once and binds the login to matrix-mcp's device.</p>
+      <div class="row">
+        <label>matrix-mcp URL<input data-f="url" placeholder="https://matrix-mcp.example.com/mcp"></label>
+        <label>Homeserver<input data-f="homeserver" placeholder="https://matrix.example.com"></label>
+        <button data-act="save">Save</button>
+      </div>
+      <p data-account></p>
+      <ol class="muted">
+        <li>Link the Matrix account.</li>
+        <li>Press <b>Test</b>: the first tool call registers matrix-mcp's device.</li>
+        <li>Open <a data-setup target="_blank" rel="noopener">matrix-mcp /setup</a>, sign in and paste your recovery key, so the device is cross-signed and can read encrypted history.</li>
+        <li>Press <b>Test</b> again: it should report the device as cross-signed.</li>
+      </ol>
+      <div class="row">
+        <button class="primary" data-act="link">Link Matrix account</button>
+        <button data-act="test">Test</button>
+        <label class="check"><input type="checkbox" data-f="disabled"> Disabled</label>
+        <button class="danger" data-act="unlink">Unlink</button>
+      </div>
+      <div data-tools></div>
+    </section>
+
+    <section class="card" id="moodle">
+      <div class="head"><h2>Moodle</h2><span class="pill" data-state></span></div>
+      <p class="muted">Runs moodle-mcp with a mobile-app web service token.</p>
+      <p data-account></p>
+      <div class="row">
+        <label>Moodle site<input data-f="site" placeholder="https://elearning.example.edu"></label>
+        <button class="primary" data-act="start">Sign in</button>
+      </div>
+      <div data-sso class="hidden">
+        <ol class="muted">
+          <li><a data-launch target="_blank" rel="noopener">Open the Moodle sign-in</a> and sign in.</li>
+          <li>The browser then tries to open a <code>moodlemobile://token=…</code> link and fails. Copy that address (from the address bar, the error page, or the developer tools' network tab) and paste it here.</li>
+        </ol>
+        <div class="row">
+          <label>moodlemobile:// address<input data-f="callback"></label>
+          <button class="primary" data-act="finish">Save</button>
+        </div>
+      </div>
+      <div data-pass class="hidden row">
+        <label>Username<input data-f="username"></label>
+        <label>Password<input data-f="password" type="password"></label>
+        <button class="primary" data-act="finish">Save</button>
+      </div>
+      <details><summary>Paste a token instead</summary>
+        <div class="row"><label>Token<input data-f="token" type="password"></label><button data-act="saveToken">Save token</button></div>
+      </details>
+      <div class="row">
+        <button data-act="test">Test</button>
+        <label class="check"><input type="checkbox" data-f="disabled"> Disabled</label>
+        <button class="danger" data-act="unlink">Unlink</button>
+      </div>
+      <div data-tools></div>
+    </section>
+
+    <section class="card" id="hub">
+      <div class="head"><h2>Gateway tools</h2><span class="pill" data-state></span></div>
+      <p class="muted">The gateway's own tools over the linked accounts: new-mail events, contacts and Moodle assignments.</p>
+      <div class="row"><button data-act="test">Test mail events</button></div>
+      <div data-tools></div>
+    </section>
+
+    <section class="card"><details><summary>Last result</summary><pre id="out">–</pre></details></section>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const API = "/v8/management/mcp-gateway";
+const $ = (sel, root = document) => root.querySelector(sel);
+let key = "";
+try { key = localStorage.getItem("mcp-gateway-key") || ""; } catch (_) {}
+let state = null;
+let moodleState = "";
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => { t.style.display = "none"; }, 5000);
+}
+function show(obj) { $("#out").textContent = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2); }
+
+async function api(method, path, body) {
+  const res = await fetch(API + path, {
+    method, headers: { "Authorization": "Bearer " + key, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) throw new Error((data && (data.error || data.message)) || res.status + " " + res.statusText);
+  return data;
+}
+
+async function run(fn, done) {
+  try { const r = await fn(); if (r !== undefined) show(r); if (done) toast(done); await load(); }
+  catch (e) { toast(e.message); show(e.message); }
+}
+
+function setState(card, upstream, linked) {
+  const pill = $("[data-state]", card);
+  const st = upstream && upstream.status;
+  pill.className = "pill";
+  if (!linked) { pill.textContent = "not linked"; return; }
+  if (!st) { pill.textContent = "linked, not served"; pill.classList.add("warn"); return; }
+  pill.textContent = st.state + (st.tool_count ? " · " + st.tool_count + " tools" : "");
+  pill.classList.add(st.state === "error" ? "err" : st.state === "connected" ? "ok" : "warn");
+  if (st.last_error) pill.title = st.last_error;
+  const tools = $("[data-tools]", card);
+  tools.innerHTML = "";
+  if (upstream.tools && upstream.tools.length) {
+    const d = document.createElement("details");
+    d.innerHTML = "<summary>Tools</summary><div class=tools></div>";
+    for (const name of upstream.tools) { const c = document.createElement("code"); c.textContent = name; $(".tools", d).appendChild(c); }
+    tools.appendChild(d);
+  }
+  if (st.last_error) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "Last error: " + st.last_error; tools.appendChild(p); }
+}
+
+function text(el, value) { el.textContent = value; }
+
+async function load() {
+  state = await api("GET", "/connectors?tools=1");
+  $("#keyCard").classList.add("hidden"); $("#app").classList.remove("hidden");
+  $("#gwEnabled").checked = !!state.enabled;
+  $("#gwState").textContent = state.enabled ? "serving /mcp" : "off";
+  $("#gwState").className = "pill " + (state.enabled ? "ok" : "warn");
+  $("#publicUrl").value = state.public_url || "";
+
+  const g = state.google, gc = $("#google");
+  $("[data-redirect]", gc).textContent = g.redirect_uri;
+  $('[data-f="client_id"]', gc).value = g.client_id || "";
+  $('[data-f="disabled"]', gc).checked = !!g.disabled;
+  text($("[data-account]", gc), g.account ? "Linked: " + g.account.email + " (since " + (g.account.linked_at || "?") + ")" : (g.client_ready ? "No account linked." : "Set the OAuth client first."));
+  setState(gc, g.upstream, !!g.account);
+
+  const m = state.mailbox, mc = $("#mailbox");
+  $('[data-f="disabled"]', mc).checked = !!m.disabled;
+  const list = $("[data-list]", mc); list.innerHTML = "";
+  for (const a of m.accounts) {
+    const tr = document.createElement("tr");
+    const guards = [a.read_only && "read only", a.drafts_only && "drafts only", a.allowed_recipients && a.allowed_recipients.length && "allowlist", a.daily_send_limit != null && ("≤" + a.daily_send_limit + "/day")].filter(Boolean).join(", ") || "–";
+    tr.innerHTML = "<td></td><td></td><td></td><td><button data-edit>Edit</button> <button class=danger data-del>Remove</button></td>";
+    text(tr.children[0], a.alias);
+    text(tr.children[1], a.provider.toUpperCase() + " · " + a.email + " · " + a.host);
+    text(tr.children[2], guards);
+    $("[data-edit]", tr).onclick = () => fillMailbox(a);
+    $("[data-del]", tr).onclick = () => confirm("Remove " + a.alias + "?") && run(() => api("DELETE", "/connectors/mailbox/accounts/" + encodeURIComponent(a.alias)), "Removed");
+    list.appendChild(tr);
+  }
+  if (!m.accounts.length) list.innerHTML = "<tr><td colspan=4 class=muted>No mailboxes yet.</td></tr>";
+  setState(mc, m.upstream, m.accounts.length > 0);
+
+  const x = state.matrix, xc = $("#matrix");
+  $('[data-f="url"]', xc).value = x.url || "";
+  $('[data-f="homeserver"]', xc).value = x.homeserver || "";
+  $('[data-f="disabled"]', xc).checked = !!x.disabled;
+  const setup = $("[data-setup]", xc); setup.href = x.setup_url || "#";
+  text($("[data-account]", xc), x.account ? "Linked: " + x.account.user_id + " on device " + x.account.device_id : "No account linked.");
+  setState(xc, x.upstream, !!x.account);
+
+  const o = state.moodle, oc = $("#moodle");
+  $('[data-f="disabled"]', oc).checked = !!o.disabled;
+  if (o.account && !$('[data-f="site"]', oc).value) $('[data-f="site"]', oc).value = o.account.url;
+  text($("[data-account]", oc), o.account ? "Linked: " + (o.account.full_name || "?") + " at " + o.account.url : "No account linked.");
+  setState(oc, o.upstream, !!o.account);
+
+  setState($("#hub"), state.hub.upstream, !!state.hub.upstream.status);
+}
+
+function fillMailbox(a) {
+  const mc = $("#mailbox");
+  $("[data-form-wrap]", mc).open = true;
+  for (const el of mc.querySelectorAll("[data-m]")) {
+    const k = el.dataset.m, v = a[k];
+    if (el.type === "checkbox") el.checked = !!v;
+    else if (k === "password") el.value = "";
+    else if (Array.isArray(v)) el.value = v.join(", ");
+    else el.value = v == null ? "" : v;
+  }
+  syncProvider();
+}
+function syncProvider() {
+  const imap = $('[data-m="provider"]').value === "imap";
+  for (const el of document.querySelectorAll("[data-imap]")) el.classList.toggle("hidden", !imap);
+  for (const el of document.querySelectorAll("[data-jmap]")) el.classList.toggle("hidden", imap);
+}
+$('[data-m="provider"]').onchange = syncProvider; syncProvider();
+
+function mailboxBody() {
+  const b = {};
+  for (const el of $("#mailbox").querySelectorAll("[data-m]")) {
+    const k = el.dataset.m;
+    if (el.type === "checkbox") b[k] = el.checked;
+    else if (el.type === "number") { if (el.value !== "") b[k] = Number(el.value); }
+    else if (k === "allowed_recipients") b[k] = el.value.split(",").map(s => s.trim()).filter(Boolean);
+    else b[k] = el.value.trim();
+  }
+  return b;
+}
+
+function bindDisabled(id, kind) {
+  $('[data-f="disabled"]', $(id)).onchange = (e) => run(() => api("PATCH", "/connectors/" + kind, { disabled: e.target.checked }), "Saved");
+}
+function bindTest(id, kind) {
+  $('[data-act="test"]', $(id)).onclick = () => run(async () => {
+    const r = await api("POST", "/connectors/" + kind + "/test");
+    toast((r.is_error ? "Error from " : "OK: ") + r.tool);
+    return r;
+  });
+}
+function bindUnlink(id, kind) {
+  $('[data-act="unlink"]', $(id)).onclick = () => confirm("Unlink " + kind + "?") && run(() => api("DELETE", "/connectors/" + kind), "Unlinked");
+}
+
+$("#saveKey").onclick = () => {
+  key = $("#key").value.trim();
+  try { localStorage.setItem("mcp-gateway-key", key); } catch (_) {}
+  load().catch(e => toast(e.message));
+};
+$("#saveGateway").onclick = () => run(() => api("PATCH", "/connectors/hub", { enabled: $("#gwEnabled").checked, public_url: $("#publicUrl").value.trim() }), "Saved");
+
+$('[data-act="save"]', $("#google")).onclick = () => run(() => api("PATCH", "/connectors/google", {
+  client_id: $('#google [data-f="client_id"]').value.trim(), client_secret: $('#google [data-f="client_secret"]').value.trim(),
+}), "Saved");
+$('[data-act="link"]', $("#google")).onclick = () => run(async () => { const r = await api("POST", "/connectors/google/link"); location.href = r.url; });
+bindDisabled("#google", "google"); bindTest("#google", "google"); bindUnlink("#google", "google");
+
+$('[data-act="saveMailbox"]', $("#mailbox")).onclick = () => {
+  const b = mailboxBody();
+  if (!b.alias) { toast("Alias is required"); return; }
+  run(() => api("PUT", "/connectors/mailbox/accounts/" + encodeURIComponent(b.alias), b), "Saved");
+};
+bindDisabled("#mailbox", "mailbox"); bindTest("#mailbox", "mailbox");
+
+$('[data-act="save"]', $("#matrix")).onclick = () => run(() => api("PATCH", "/connectors/matrix", {
+  url: $('#matrix [data-f="url"]').value.trim(), homeserver: $('#matrix [data-f="homeserver"]').value.trim(),
+}), "Saved");
+$('[data-act="link"]', $("#matrix")).onclick = () => run(async () => { const r = await api("POST", "/connectors/matrix/link"); location.href = r.url; });
+bindDisabled("#matrix", "matrix"); bindTest("#matrix", "matrix"); bindUnlink("#matrix", "matrix");
+
+const oc = $("#moodle");
+$('[data-act="start"]', oc).onclick = () => run(async () => {
+  const r = await api("POST", "/connectors/moodle/link", { site: $('[data-f="site"]', oc).value.trim() });
+  $('[data-f="site"]', oc).value = r.site;
+  $("[data-sso]", oc).classList.toggle("hidden", r.mode !== "sso");
+  $("[data-pass]", oc).classList.toggle("hidden", r.mode !== "password");
+  if (r.mode === "sso") { moodleState = r.state; $("[data-launch]", oc).href = r.url; }
+  return r;
+});
+for (const btn of oc.querySelectorAll('[data-act="finish"]')) btn.onclick = () => run(() => api("POST", "/connectors/moodle/token", {
+  site: $('[data-f="site"]', oc).value.trim(), state: moodleState,
+  callback_url: $('[data-f="callback"]', oc).value.trim(),
+  username: $('[data-f="username"]', oc).value.trim(), password: $('[data-f="password"]', oc).value,
+}), "Moodle linked");
+$('[data-act="saveToken"]', oc).onclick = () => run(() => api("POST", "/connectors/moodle/token", {
+  site: $('[data-f="site"]', oc).value.trim(), token: $('[data-f="token"]', oc).value.trim(),
+}), "Moodle linked");
+bindDisabled("#moodle", "moodle"); bindTest("#moodle", "moodle"); bindUnlink("#moodle", "moodle");
+bindTest("#hub", "hub");
+
+const linked = new URLSearchParams(location.search).get("linked");
+if (linked) { toast("Linked " + linked); history.replaceState(null, "", location.pathname); }
+if (key) load().catch(e => { toast(e.message); $("#keyCard").classList.remove("hidden"); });
+</script>
+</body>
+</html>
