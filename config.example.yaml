@@ -1419,6 +1419,7 @@ observability:
 #         Authorization: "Bearer ${DOCS_MCP_TOKEN}"
 #       exclude-tools: ["delete_page"]
 #       timeout: "60s"                # per tool call; empty means no limit
+#       inference-egress: false       # opt in to the HA drain-fence inference mark
 #     - name: "local"
 #       transport: "stdio"
 #       command: "/usr/local/bin/some-mcp-server"

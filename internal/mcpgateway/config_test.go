@@ -1,11 +1,13 @@
 package mcpgateway
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
 
 func TestExposedToolNameStaysWithinClientLimits(t *testing.T) {
@@ -57,7 +59,7 @@ func TestNormalizeSettings(t *testing.T) {
 			{Name: "weird", Transport: "websocket", URL: "https://example.com"},
 		},
 		Keys: []config.MCPGatewayKeyAccess{{APIKey: "k1", Upstreams: []string{"ok"}}},
-	})
+	}, []string{"k1", "k2"})
 	if len(errs) != 4 {
 		t.Fatalf("errors = %v, want 4", errs)
 	}
@@ -72,8 +74,17 @@ func TestNormalizeSettings(t *testing.T) {
 	if cmd.Timeout != 2*time.Minute || len(cmd.Env) != 1 || cmd.Env[0] != "TOKEN=secret-value" {
 		t.Fatalf("stdio spec = %+v", cmd)
 	}
-	if !got.allows("k1", "ok") || got.allows("k1", "cmd") || !got.allows("other", "cmd") {
+	cfgKey := func(key string) Principal { return Principal{Key: key, Provider: sdkaccess.DefaultAccessProviderName} }
+	if !got.allows(cfgKey("k1"), "ok") || got.allows(cfgKey("k1"), "cmd") || !got.allows(cfgKey("k2"), "cmd") {
 		t.Fatal("allowlist mismatch")
+	}
+	// A config key from another generation fails closed; other providers'
+	// principals are not config keys.
+	if got.allows(cfgKey("k3"), "cmd") || !got.allows(Principal{Key: "k3", Provider: "plugin"}, "cmd") {
+		t.Fatal("generation check mismatch")
+	}
+	if len(ok.secrets) == 0 || !slices.Contains(ok.secrets, "secret-value") || !slices.Contains(cmd.secrets, "secret-value") {
+		t.Fatalf("secrets not collected: %v %v", ok.secrets, cmd.secrets)
 	}
 }
 

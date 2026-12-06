@@ -16,12 +16,16 @@ import (
 // so enabling it is a hot reload.
 func (s *Server) setupMCPGatewayRoutes(cfg *config.Config) {
 	var gwCfg config.MCPGatewayConfig
+	var clientKeys []string
 	if cfg != nil {
-		gwCfg = cfg.MCPGateway
+		gwCfg, clientKeys = cfg.MCPGateway, cfg.APIKeys
 	}
-	s.mcpGateway = mcpgateway.New(gwCfg)
+	s.mcpGateway = mcpgateway.New(gwCfg, clientKeys)
 	handler := func(c *gin.Context) {
-		s.mcpGateway.ServeHTTP(c.Writer, c.Request, c.GetString("userApiKey"))
+		s.mcpGateway.ServeHTTP(c.Writer, c.Request, mcpgateway.Principal{
+			Key:      c.GetString("userApiKey"),
+			Provider: c.GetString("accessProvider"),
+		})
 	}
 	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
 		s.engine.Handle(method, "/mcp", s.mcpGatewayEnabled, AuthMiddleware(s.accessManager), handler)
@@ -37,7 +41,10 @@ func (s *Server) mcpGatewayEnabled(c *gin.Context) {
 
 func (s *Server) applyMCPGatewayConfig(cfg *config.Config) {
 	if s.mcpGateway != nil && cfg != nil {
-		s.mcpGateway.Apply(cfg.MCPGateway)
+		// The policy carries the API keys of the same generation, so a key
+		// the access manager already accepts but this policy does not know
+		// is denied until this call publishes the matching allowlist.
+		s.mcpGateway.Apply(cfg.MCPGateway, cfg.APIKeys)
 	}
 }
 
