@@ -47,6 +47,10 @@ type MCPGatewayUpstream struct {
 	// Timeout bounds a single tool call, as a Go duration ("60s"). Empty means
 	// no limit. Connecting and listing tools always use a bounded handshake.
 	Timeout string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	// InferenceEgress marks direct HTTP dials to this upstream as inference
+	// traffic for the HA drain fence (CLIPROXY_HA_INFERENCE_EGRESS). Off by
+	// default: MCP traffic is not inference unless configured so.
+	InferenceEgress bool `yaml:"inference-egress,omitempty" json:"inference-egress,omitempty"`
 }
 
 // MCPGatewayKeyAccess limits one client API key to the named upstreams.
