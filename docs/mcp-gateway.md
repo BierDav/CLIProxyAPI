@@ -14,6 +14,8 @@ This is a fork patch (`mcp-gateway` in `.fork-kit.toml`). The code lives in
   `X-Api-Key`, and the other forms the access providers accept). Requests without
   a valid key get `401`. The endpoint requires a key even if the proxy has no
   `api-keys` configured; it then rejects every request.
+- Header credentials shorter than 4 characters are refused at configuration
+  time, because they cannot be redacted from error text without mangling it.
 - When `mcp-gateway.enabled` is false, `/mcp` answers `404`.
 - While the proxy is in example-API-key safe mode, `/mcp` answers `403` like
   `/v1`.
@@ -22,15 +24,33 @@ This is a fork patch (`mcp-gateway` in `.fork-kit.toml`). The code lives in
   with the public `Host` would fail it. Validate the public `Host` and `Origin`
   at the ingress.
 
-The endpoint is **stateless**: it never issues an `Mcp-Session-Id`, and every
-POST is answered on its own. Any replica can serve any request, so it needs no
-session affinity behind a load balancer. `GET` and `DELETE` answer `405`, which
-the specification allows; clients then use POST only. Responses to POST are SSE
-streams with a comment line every 30 seconds, so a slow tool call is not cut off
-by an idle timeout in an ingress.
+### Protocol: 2026-07-28 only
 
-Supported protocol versions are those of the Go SDK (`2025-03-26` through
-`2026-07-28`).
+`/mcp` serves only the stateless MCP revision **2026-07-28**: every request is
+its own POST and carries its protocol version, client info and capabilities in
+`_meta.io.modelcontextprotocol/*`, mirrored in the `MCP-Protocol-Version` and
+`Mcp-Method` headers; `server/discover` replaces the `initialize` handshake.
+There are no protocol sessions, no standalone GET stream and no resumable
+streams, so any replica can serve any request without session affinity, and
+the gateway keeps no per-client state.
+
+Clients of earlier revisions get a clear error and no fallback:
+
+| Request | Answer |
+| --- | --- |
+| `GET` or `DELETE` (standalone stream, session teardown) | `405`, `Allow: POST` |
+| `Mcp-Session-Id` header | `400`, "MCP protocol sessions are not supported" |
+| `Last-Event-ID` header | `400`, "resumable streams are not supported" |
+| Missing or other `MCP-Protocol-Version` | `400` with `UnsupportedProtocolVersionError` (`-32022`, `supported: ["2026-07-28"]`) |
+| `initialize` or any call without the per-request `_meta` | JSON-RPC `UnsupportedProtocolVersionError` from the SDK |
+
+The specification says a 2026-07-28-only server SHOULD *ignore* `Mcp-Session-Id`
+and `Last-Event-ID`; the gateway rejects them instead, by design, so that a
+legacy client fails loudly instead of half-working.
+
+Responses to POST are SSE streams scoped to the request, with an SSE comment
+every 30 seconds so a slow tool call is not cut off by an ingress idle timeout,
+and `X-Accel-Buffering: no` so reverse proxies do not buffer them.
 
 Example client configuration (Claude Code):
 
@@ -77,7 +97,7 @@ mcp-gateway:
 | `tool-cache-ttl` | How long an upstream's tool list is cached (Go duration, default `5m`). |
 | `upstreams[].name` | Tool prefix. 1-32 letters, digits or `-` (no `_`), unique ignoring case. |
 | `upstreams[].disabled` | Keep the entry without serving it. |
-| `upstreams[].transport` | `streamable-http` (default), `sse` (the older HTTP+SSE transport) or `stdio`. |
+| `upstreams[].transport` | `streamable-http` (default), `sse` (the deprecated 2024-11-05 HTTP+SSE transport) or `stdio`. |
 | `upstreams[].url` | Endpoint for `streamable-http` and `sse`. |
 | `upstreams[].headers` | Sent with every HTTP request to the upstream. |
 | `upstreams[].command`, `args`, `env` | Process for `stdio`. It inherits the proxy's environment plus `env`. |
@@ -128,8 +148,50 @@ passed through unchanged.
 - HTTP upstreams only talk to the configured origin (scheme, host and port).
   A legacy SSE `endpoint` event or a redirect that points elsewhere is refused
   before any request is sent, so configured headers never leave the origin.
-- Progress notifications, sampling and elicitation are not relayed. Prompts and
-  resources are not aggregated.
+- A tool call is never retried.
+- If the client's `tools/call` carries a progress token, the upstream's progress
+  for that call is relayed in the call's response stream under the client's
+  token. For HTTP upstreams progress is read from the upstream's response stream
+  in order, so none is lost; for stdio upstreams it is best effort (the SDK
+  dispatches notifications asynchronously, so one that arrives just before the
+  result can be dropped).
+- Prompts, resources and resource subscriptions are not offered downstream.
+
+## Upstream protocol revisions
+
+Upstreams may speak either era. Per upstream the gateway first tries the
+2026-07-28 `server/discover`, and falls back to the `initialize` handshake of
+2025-03-26 through 2025-11-25 (including `Mcp-Session-Id` sessions). The
+negotiated revision is shown as `protocol` in the status. Downstream clients
+always speak 2026-07-28 to the gateway, whatever the upstream speaks.
+
+## Legacy upstreams
+
+An upstream that only speaks a session-based revision is adapted to the
+stateless endpoint like this:
+
+- **One shared session per replica.** Each replica keeps one initialized
+  session per legacy upstream and multiplexes every downstream request over it.
+  The session belongs to the gateway, never to a downstream client.
+- **Session state is shared by all clients.** An upstream server that keeps
+  per-session state (a selected project, a login, a working directory) shares
+  it across every client of the gateway on that replica, and differs between
+  replicas. Such servers are not suitable behind the gateway.
+- **Expired sessions.** If the upstream forgets the session (HTTP 404 for the
+  session), the gateway re-initializes. `tools/list` is idempotent and is
+  retried once transparently. `tools/call` is never retried: the client gets a
+  tool error saying the call did not run, and the next request uses a new
+  session.
+- **Notifications.** Progress for an in-flight call is relayed as above.
+  `notifications/tools/list_changed` refreshes the tool cache. Other unsolicited
+  notifications (for example log messages) are logged at debug level and
+  otherwise dropped.
+- **Server-to-client requests.** 2026-07-28 carries sampling, elicitation and
+  roots only as `input_required` results (MRTR), which a legacy upstream's
+  requests cannot be mapped to. The gateway does not advertise sampling or
+  elicitation to upstreams and answers such requests with a JSON-RPC error at
+  once; `roots/list` is answered with an empty list. Nothing waits on the
+  downstream client.
 
 ## Access policy and reloads
 
@@ -170,6 +232,7 @@ stderr is logged at debug level.
       "name": "docs",
       "transport": "streamable-http",
       "state": "connected",
+      "protocol": "2026-07-28",
       "tool_count": 12,
       "tools_fetched_at": "2026-12-06T10:00:00Z",
       "last_connected_at": "2026-12-06T10:00:00Z"
@@ -180,7 +243,9 @@ stderr is logged at debug level.
 
 `state` is `idle` (not used yet), `connected`, `disconnected` (the session ended;
 the next use reconnects), `error` (the last connection attempt failed; see
-`last_error`) or `closed`. The status is per replica.
+`last_error`) or `closed`. `protocol` is the revision negotiated with the
+upstream (for example `2026-07-28`, or `2025-11-25` for a legacy upstream).
+The status is per replica.
 
 ## High availability
 
@@ -191,9 +256,14 @@ the next use reconnects), `error` (the last connection attempt failed; see
   `shutdown-timeout`), then the gateway closes its upstream sessions and stops
   stdio processes, including upstreams that an earlier reload removed.
 - Removing or reconnecting an upstream cancels its handshakes and calls in
-  flight and closes idle HTTP connections. A stdio process that has not exited
-  2 seconds after its session was closed is killed and reaped, so a wedged
-  server that stops reading cannot block a reload or shutdown.
+  flight and closes idle HTTP connections. A stdio child is tracked from the
+  moment it starts, including while it is still initializing; one that has not
+  exited 2 seconds after its retirement began is killed and reaped before
+  shutdown completes, so a child that ignores SIGTERM or stops reading cannot
+  block a reload or shutdown.
+- A tool-list refresh that does not finish within the connect timeout drops the
+  session and kills a stdio child, which releases I/O stuck on a server that
+  stopped reading, and frees the refresh slot.
 - MCP traffic is not inference traffic. Only an upstream with
   `inference-egress: true` has its direct HTTP dials marked
   (`helps.WithInferenceDial`); with `CLIPROXY_HA_INFERENCE_EGRESS=1` the drain
@@ -205,15 +275,21 @@ AGENTS.md forbids timeouts once an upstream connection is established. The
 gateway deliberately keeps these, because one shared endpoint aggregates many
 independent servers:
 
-- connect, initialize and refreshing a tool list: 15 seconds, so a hung
-  upstream cannot hold `tools/list` or the connection pool;
+- connect, discover or initialize, and refreshing a tool list: 15 seconds, so
+  a hung upstream cannot hold `tools/list` or the refresh slots; a caller
+  waiting on a first discovery gives up after 15 seconds plus the 2-second
+  grace even if the upstream's I/O is stuck;
 - closing a removed upstream: 2 seconds, then the stdio process is killed;
 - a tool call: only `upstreams[].timeout`, which is off by default.
-- A stdio upstream runs once per replica.
+
+A stdio upstream runs once per replica.
 
 ## Limits and follow-ups
 
 - No OAuth to upstreams; use static headers.
 - No management panel UI; the status endpoint is JSON only.
-- No relay of progress notifications, prompts or resources.
+- No prompts, resources or resource subscriptions downstream.
+- No relay of upstream server-to-client requests (sampling, elicitation) as
+  2026-07-28 `input_required` results.
+- stdio progress relay is best effort.
 - Allowlists match the key value; there is no per-key name.

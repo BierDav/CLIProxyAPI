@@ -1404,8 +1404,9 @@ observability:
     addr: "127.0.0.1:8316"
 
 # MCP gateway (fork patch, see docs/mcp-gateway.md). Serves one MCP endpoint at
-# /mcp (Streamable HTTP, stateless) that aggregates the tools of the upstreams
-# below. Clients authenticate with a client API key, as for /v1. Tools appear as
+# /mcp that aggregates the tools of the upstreams below. /mcp speaks only the
+# stateless MCP revision 2026-07-28; upstreams may speak 2026-07-28 or the
+# session-based 2025 revisions. Clients authenticate with a client API key, as for /v1. Tools appear as
 # "<upstream>__<tool>". Header and env values may reference environment
 # variables as ${NAME}; keep tokens out of this file.
 # mcp-gateway:

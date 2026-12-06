@@ -58,7 +58,7 @@ func TestNormalizeSettings(t *testing.T) {
 			{Name: "cmd", Transport: "stdio", Command: "server", Env: map[string]string{"TOKEN": "${MCPGW_TEST_TOKEN}"}, Timeout: "2m"},
 			{Name: "weird", Transport: "websocket", URL: "https://example.com"},
 		},
-		Keys: []config.MCPGatewayKeyAccess{{APIKey: "k1", Upstreams: []string{"ok"}}},
+		Keys: []config.MCPGatewayKeyAccess{{APIKey: "k1", Upstreams: []string{"ok"}}, {APIKey: "gone", Upstreams: []string{"ok"}}},
 	}, []string{"k1", "k2"})
 	if len(errs) != 4 {
 		t.Fatalf("errors = %v, want 4", errs)
@@ -82,6 +82,12 @@ func TestNormalizeSettings(t *testing.T) {
 	// principals are not config keys.
 	if got.allows(cfgKey("k3"), "cmd") || !got.allows(Principal{Key: "k3", Provider: "plugin"}, "cmd") {
 		t.Fatal("generation check mismatch")
+	}
+	// Membership comes before the allowlist: a key removed from api-keys, or
+	// accepted from another configuration, is denied even though an
+	// allowlist entry still names it.
+	if got.allows(cfgKey("gone"), "ok") {
+		t.Fatal("allowlist entry granted a key that is not in this configuration")
 	}
 	if len(ok.secrets) == 0 || !slices.Contains(ok.secrets, "secret-value") || !slices.Contains(cmd.secrets, "secret-value") {
 		t.Fatalf("secrets not collected: %v %v", ok.secrets, cmd.secrets)
