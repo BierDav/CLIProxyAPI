@@ -126,24 +126,38 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 		if errParse != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return spec, fmt.Errorf("upstream %q needs an http(s) url", spec.Name)
 		}
+		// URL userinfo, queries and fragments are stripped wherever a URL is
+		// redacted. Their values are also redacted as plain text when long
+		// enough to do so without mangling normal output.
 		if parsed.User != nil {
 			if password, ok := parsed.User.Password(); ok {
-				spec.secrets = append(spec.secrets, password)
+				spec.secrets = appendSecret(spec.secrets, password)
 			}
-			spec.secrets = append(spec.secrets, parsed.User.Username())
+			spec.secrets = appendSecret(spec.secrets, parsed.User.Username())
 		}
 		for _, values := range parsed.Query() {
-			spec.secrets = append(spec.secrets, values...)
+			for _, value := range values {
+				spec.secrets = appendSecret(spec.secrets, value)
+			}
 		}
 		if len(raw.Headers) > 0 {
 			spec.Headers = make(map[string]string, len(raw.Headers))
 			for key, value := range raw.Headers {
 				if key = strings.TrimSpace(key); key != "" {
 					resolved := expandEnvRefs(value)
+					// Header values are treated as credentials. One too short
+					// to redact safely is refused rather than left visible.
+					if trimmed := strings.TrimSpace(resolved); trimmed != "" && len(trimmed) < minSecretLength {
+						return spec, fmt.Errorf("upstream %q header %q is shorter than %d characters and cannot be redacted safely", spec.Name, key, minSecretLength)
+					}
 					spec.Headers[key] = resolved
-					spec.secrets = append(spec.secrets, resolved)
+					spec.secrets = appendSecret(spec.secrets, resolved)
 					if _, token, found := strings.Cut(resolved, " "); found {
-						spec.secrets = append(spec.secrets, strings.TrimSpace(token))
+						token = strings.TrimSpace(token)
+						if len(token) < minSecretLength {
+							return spec, fmt.Errorf("upstream %q header %q has a credential shorter than %d characters", spec.Name, key, minSecretLength)
+						}
+						spec.secrets = appendSecret(spec.secrets, token)
 					}
 				}
 			}
@@ -157,7 +171,9 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 		for key, value := range raw.Env {
 			resolved := expandEnvRefs(value)
 			spec.Env = append(spec.Env, key+"="+resolved)
-			spec.secrets = append(spec.secrets, resolved)
+			// Short env values are flags such as DEBUG=1, not secrets;
+			// redacting them would mangle normal output.
+			spec.secrets = appendSecret(spec.secrets, resolved)
 		}
 		slices.Sort(spec.Env)
 	default:
@@ -222,13 +238,25 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 	return out, errs
 }
 
-// allows reports whether principal may use the upstream.
-func (s *settings) allows(principal Principal, upstream string) bool {
-	if allowed, restricted := s.keys[principal.Key]; restricted {
-		return allowed[upstream]
+// appendSecret records value for redaction if it is long enough to redact
+// without mangling normal output (see minSecretLength).
+func appendSecret(secrets []string, value string) []string {
+	if len(value) < minSecretLength {
+		return secrets
 	}
+	return append(secrets, value)
+}
+
+// allows reports whether principal may use the upstream. A config API key
+// must belong to this configuration before its allowlist is consulted: a key
+// that was removed, or that the access manager accepts from another
+// configuration, is denied even if an allowlist entry still names it.
+func (s *settings) allows(principal Principal, upstream string) bool {
 	if principal.Provider == sdkaccess.DefaultAccessProviderName && !s.clientKeys[principal.Key] {
 		return false
+	}
+	if allowed, restricted := s.keys[principal.Key]; restricted {
+		return allowed[upstream]
 	}
 	return true
 }

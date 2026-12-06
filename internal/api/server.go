@@ -61,6 +61,7 @@ type Server struct {
 	museCodeHandler  *musecode.Handler
 	tunnelHub        *wstunnel.Hub
 	mcpGateway       *mcpgateway.Gateway
+	mcpPolicyMu      sync.Mutex
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex

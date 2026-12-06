@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 const (
 	stdioHelperEnv = "MCPGATEWAY_TEST_STDIO_UPSTREAM"
 	stdioFreezeEnv = "MCPGATEWAY_TEST_STDIO_FREEZE"
+	stdioHangEnv   = "MCPGATEWAY_TEST_STDIO_HANG_PIDFILE"
 )
 
 type freezableReader struct {
@@ -39,8 +43,18 @@ func (f *freezableReader) Close() error { return f.r.Close() }
 
 // TestMain lets the test binary double as a stdio upstream MCP server.
 func TestMain(m *testing.M) {
+	if pidFile := os.Getenv(stdioHangEnv); pidFile != "" {
+		// A child that ignores SIGTERM and never answers initialize.
+		signal.Ignore(syscall.SIGTERM)
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+		time.Sleep(time.Hour)
+		os.Exit(0)
+	}
 	if name := os.Getenv(stdioHelperEnv); name != "" {
 		server := newUpstreamMCPServer(name)
+		mcp.AddTool(server, &mcp.Tool{Name: "pid"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strconv.Itoa(os.Getpid())}}}, nil, nil
+		})
 		var transport mcp.Transport = &mcp.StdioTransport{}
 		if os.Getenv(stdioFreezeEnv) != "" {
 			// "freeze" makes the process stop reading stdin for good, like a
@@ -184,23 +198,6 @@ func callText(t *testing.T, session *mcp.ClientSession, name string, args any) (
 		}
 	}
 	return strings.Join(texts, "\n"), result.IsError
-}
-
-// Clients that still speak the session-based protocol work against the
-// stateless endpoint, which never issues an Mcp-Session-Id.
-func TestGatewayServesLegacyProtocolClients(t *testing.T) {
-	alpha := startHTTPUpstream(t, "alpha")
-	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
-	url := startGateway(t, g).URL
-	for _, version := range []string{"2025-03-26", "2025-06-18", "2025-11-25"} {
-		session := connectClientVersion(t, url, "key", version)
-		if session.ID() != "" {
-			t.Fatalf("%s: gateway issued session id %q", version, session.ID())
-		}
-		if text, isErr := callText(t, session, "alpha__echo", map[string]any{"message": version}); isErr || text != "alpha:"+version {
-			t.Fatalf("%s: alpha__echo = %q (isError %v)", version, text, isErr)
-		}
-	}
 }
 
 func TestGatewayNamespacesAndRoutesTools(t *testing.T) {
@@ -357,10 +354,10 @@ func TestGatewayHotReloadAddsAndRemovesUpstreams(t *testing.T) {
 	if got := toolNames(t, session); len(got) != 3 {
 		t.Fatalf("before reload: %v", got)
 	}
-	alphaBefore := g.gen.upstreams["alpha"]
+	alphaBefore := g.gen.upstreams["alpha"].conn
 
 	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg, httpUpstreamConfig("beta", beta.http.URL)}}, nil)
-	if g.gen.upstreams["alpha"] != alphaBefore {
+	if g.gen.upstreams["alpha"].conn != alphaBefore {
 		t.Fatal("unchanged upstream was replaced on reload")
 	}
 	if got := toolNames(t, session); len(got) != 6 {
@@ -408,20 +405,20 @@ func TestGatewayToolCacheTTL(t *testing.T) {
 	t.Cleanup(func() { counting.CloseClientConnections(); counting.Close() })
 	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, ToolCacheTTL: "1m", Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", counting.URL)}})
 	defer g.Close()
-	u := g.gen.upstreams["alpha"]
+	u := g.gen.upstreams["alpha"].conn
 	var clock atomic.Int64
 	clock.Store(time.Unix(1_700_000_000, 0).UnixNano())
 	u.now = func() time.Time { return time.Unix(0, clock.Load()) }
 
 	ctx := context.Background()
-	if tools := u.listTools(ctx); len(tools) != 3 {
+	if tools := u.listTools(ctx, time.Minute); len(tools) != 3 {
 		t.Fatalf("first discovery: %d tools", len(tools))
 	}
-	if tools := u.listTools(ctx); len(tools) != 3 || lists.Load() != 1 {
+	if tools := u.listTools(ctx, time.Minute); len(tools) != 3 || lists.Load() != 1 {
 		t.Fatalf("within TTL: %d tools, %d upstream lists; want cached", len(tools), lists.Load())
 	}
 	clock.Add(int64(2 * time.Minute))
-	if tools := u.listTools(ctx); len(tools) != 3 {
+	if tools := u.listTools(ctx, time.Minute); len(tools) != 3 {
 		t.Fatalf("after TTL the cached list is served at once, got %d tools", len(tools))
 	}
 	waitFor(t, "background refresh after TTL", func() bool { return lists.Load() == 2 })

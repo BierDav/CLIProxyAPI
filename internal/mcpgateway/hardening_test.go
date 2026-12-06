@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -36,7 +37,7 @@ func listNames(gen *generation, p Principal) []string {
 }
 
 func callErr(gen *generation, p Principal, name string) error {
-	_, err := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: name})
+	_, err := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: name}, nil)
 	return err
 }
 
@@ -107,7 +108,7 @@ func TestGatewayRefusesSSEEndpointOnAnotherOrigin(t *testing.T) {
 	}}}, nil, 2*time.Second)
 	defer g.Close()
 
-	result, _ := callTool(context.Background(), g.current(), Principal{Key: "k"}, &mcp.CallToolParamsRaw{Name: "legacy__echo"})
+	result, _ := callTool(context.Background(), g.current(), Principal{Key: "k"}, &mcp.CallToolParamsRaw{Name: "legacy__echo"}, nil)
 	if result == nil || !result.IsError {
 		t.Fatalf("call through a foreign endpoint = %+v, want a tool error", result)
 	}
@@ -173,10 +174,10 @@ func TestGatewayFilterReloadHidesCachedTools(t *testing.T) {
 	if got := listNames(g.current(), Principal{Key: "k"}); len(got) != 3 {
 		t.Fatalf("tools = %v", got)
 	}
-	before := g.current().upstreams["alpha"]
+	before := g.current().upstreams["alpha"].conn
 	cfg.ExcludeTools = []string{"echo"}
 	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{cfg}}, nil)
-	if g.current().upstreams["alpha"] != before {
+	if g.current().upstreams["alpha"].conn != before {
 		t.Fatal("filter-only reload replaced the upstream")
 	}
 	// Make any refresh fail, so only the filter can hide the tool.
@@ -264,19 +265,16 @@ func TestGatewayRetiresWedgedStdioUpstream(t *testing.T) {
 	defer g.Close()
 	gen := g.current()
 	p := Principal{Key: "k"}
-	if result, errCall := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: "wedged__freeze"}); errCall != nil || result.IsError {
+	if result, errCall := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: "wedged__freeze"}, nil); errCall != nil || result.IsError {
 		t.Fatalf("freeze: %v %+v", errCall, result)
 	}
-	u := gen.upstreams["wedged"]
-	u.mu.Lock()
-	pid := u.cmd.Process.Pid
-	u.mu.Unlock()
+	pid := stdioPID(t, gen, p, "wedged")
 
 	// Larger than a pipe buffer, so the write blocks once the server stops reading.
 	big := fmt.Sprintf(`{"message":%q}`, strings.Repeat("x", 4<<20))
 	callDone := make(chan *mcp.CallToolResult, 1)
 	go func() {
-		result, _ := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: "wedged__echo", Arguments: []byte(big)})
+		result, _ := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: "wedged__echo", Arguments: []byte(big)}, nil)
 		callDone <- result
 	}()
 	time.Sleep(200 * time.Millisecond) // let the write block
@@ -344,7 +342,7 @@ func TestGatewayRedactsSecrets(t *testing.T) {
 	gen := g.current()
 	var texts []string
 	for _, name := range []string{"leaky__leak", "dead__echo", "noisy__echo"} {
-		result, errCall := callTool(context.Background(), gen, Principal{Key: "k"}, &mcp.CallToolParamsRaw{Name: name})
+		result, errCall := callTool(context.Background(), gen, Principal{Key: "k"}, &mcp.CallToolParamsRaw{Name: name}, nil)
 		if errCall != nil {
 			texts = append(texts, errCall.Error())
 			continue
@@ -375,9 +373,11 @@ func TestGatewayRedactsSecrets(t *testing.T) {
 }
 
 func TestRedactorText(t *testing.T) {
+	// The redactor redacts every value it is given; config validation decides
+	// which values are long enough to be collected (see TestShortSecrets).
 	r := newRedactor([]string{"Bearer tok-123456", "tok-123456", "abc"})
 	got := r.text(`auth "Bearer tok-123456" at https://user:pw@host.example:8443/p/a?token=x#f and tok-123456 abc`)
-	want := `auth "[REDACTED]" at https://host.example:8443/p/a and [REDACTED] abc`
+	want := `auth "[REDACTED]" at https://host.example:8443/p/a and [REDACTED] [REDACTED]`
 	if got != want {
 		t.Fatalf("text = %q, want %q", got, want)
 	}
@@ -390,4 +390,22 @@ func mustParse(t *testing.T, raw string) *url.URL {
 		t.Fatal(errParse)
 	}
 	return parsed
+}
+
+// stdioPID asks a stdio test upstream for its process ID.
+func stdioPID(t *testing.T, gen *generation, p Principal, upstream string) int {
+	t.Helper()
+	result, errCall := callTool(context.Background(), gen, p, &mcp.CallToolParamsRaw{Name: upstream + "__pid"}, nil)
+	if errCall != nil || result.IsError {
+		t.Fatalf("pid: %v %+v", errCall, result)
+	}
+	pid, errAtoi := strconv.Atoi(result.Content[0].(*mcp.TextContent).Text)
+	if errAtoi != nil {
+		t.Fatal(errAtoi)
+	}
+	return pid
+}
+
+func processGone(pid int) bool {
+	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,18 +39,29 @@ func (k mcpKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(req)
 }
 
-func postMCPInitialize(t *testing.T, s *Server, key string) *httptest.ResponseRecorder {
+// postMCP sends one stateless 2026-07-28 request to /mcp.
+func postMCP(t *testing.T, s *Server, key, method string) *httptest.ResponseRecorder {
 	t.Helper()
-	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":{"_meta":{` +
+		`"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+		`"io.modelcontextprotocol/clientInfo":{"name":"t","version":"1"},` +
+		`"io.modelcontextprotocol/clientCapabilities":{}}}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
+	req.Header.Set("Mcp-Method", method)
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	recorder := httptest.NewRecorder()
 	s.engine.ServeHTTP(recorder, req)
 	return recorder
+}
+
+func postMCPDiscover(t *testing.T, s *Server, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	return postMCP(t, s, key, "server/discover")
 }
 
 func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
@@ -59,7 +71,7 @@ func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
 	s := newTestServerWithConfig(t, cfg)
 	t.Cleanup(s.closeMCPGateway)
 
-	if got := postMCPInitialize(t, s, "test-key").Code; got != http.StatusNotFound {
+	if got := postMCPDiscover(t, s, "test-key").Code; got != http.StatusNotFound {
 		t.Fatalf("disabled gateway status = %d, want 404", got)
 	}
 
@@ -80,7 +92,7 @@ func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
 		{"wrong key", "nope", http.StatusUnauthorized},
 		{"valid key", "test-key", http.StatusOK},
 	} {
-		if got := postMCPInitialize(t, s, tc.key); got.Code != tc.want {
+		if got := postMCPDiscover(t, s, tc.key); got.Code != tc.want {
 			t.Fatalf("%s: status = %d, want %d, body %s", tc.name, got.Code, tc.want, got.Body.String())
 		}
 	}
@@ -97,7 +109,7 @@ func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
 	session, errConnect := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   proxy.URL + "/mcp",
 		HTTPClient: &http.Client{Transport: mcpKeyTransport{key: "test-key"}},
-	}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
+	}, nil)
 	if errConnect != nil {
 		t.Fatalf("connect: %v", errConnect)
 	}
@@ -207,8 +219,85 @@ func TestMCPGatewayBlockedInExampleAPIKeySafeMode(t *testing.T) {
 	cfg.MCPGateway = proxyconfig.MCPGatewayConfig{Enabled: true, Upstreams: []proxyconfig.MCPGatewayUpstream{{Name: "docs", URL: startMCPUpstream(t)}}}
 	s := newTestServerWithConfig(t, cfg, WithExampleAPIKeySafeMode())
 	t.Cleanup(s.closeMCPGateway)
-	recorder := postMCPInitialize(t, s, "your-api-key-1")
+	recorder := postMCPDiscover(t, s, "your-api-key-1")
 	if recorder.Code != http.StatusForbidden || recorder.Header().Get("X-CPA-SAFE-MODE") != "example-api-key" {
 		t.Fatalf("status = %d headers = %v body = %s", recorder.Code, recorder.Header(), recorder.Body.String())
+	}
+}
+
+// postMCPToolsList returns the HTTP status and whether the docs tool is listed.
+func postMCPToolsList(t *testing.T, s *Server, key string) (int, bool) {
+	t.Helper()
+	recorder := postMCP(t, s, key, "tools/list")
+	return recorder.Code, strings.Contains(recorder.Body.String(), "docs__search")
+}
+
+// Two overlapping reloads must leave the access keys and the MCP policy on the
+// same configuration, and the window between publishing the two fails closed.
+func TestMCPGatewayOverlappingReloadsKeepAccessAndPolicyTogether(t *testing.T) {
+	upstreamURL := startMCPUpstream(t)
+	gateway := proxyconfig.MCPGatewayConfig{Enabled: true, Upstreams: []proxyconfig.MCPGatewayUpstream{{Name: "docs", URL: upstreamURL}}}
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"key-0"}}, MCPGateway: gateway}
+	s := newTestServerWithConfig(t, cfg)
+	t.Cleanup(s.closeMCPGateway)
+	if code, sees := postMCPToolsList(t, s, "key-0"); code != http.StatusOK || !sees {
+		t.Fatalf("initial key: status %d, sees %v", code, sees)
+	}
+
+	withKey := func(key string) *proxyconfig.Config {
+		next := s.getConfig().CloneForRuntime()
+		next.APIKeys = []string{key}
+		next.MCPGateway = gateway
+		return next
+	}
+	cfgA, cfgB := withKey("key-a"), withKey("key-b")
+
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	var first atomic.Bool
+	mcpPolicyPublishHook = func() {
+		if first.CompareAndSwap(false, true) {
+			close(paused)
+			<-release
+		}
+	}
+	t.Cleanup(func() { mcpPolicyPublishHook = nil })
+
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		s.UpdateClients(cfgA)
+	}()
+	<-paused
+	// Reload A has published its keys but not its policy: key-a authenticates
+	// but sees nothing.
+	if code, sees := postMCPToolsList(t, s, "key-a"); code != http.StatusOK || sees {
+		t.Fatalf("key-a during the publish window: status %d, sees %v; want 200 with no tools", code, sees)
+	}
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		s.UpdateClients(cfgB)
+	}()
+	// B waits for A's publication; it cannot interleave its keys or policy.
+	select {
+	case <-doneB:
+		t.Fatal("reload B finished while reload A was still publishing")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-doneA
+	<-doneB
+
+	// Whichever reload published last, a key the access manager accepts is
+	// known to the MCP policy.
+	for _, key := range []string{"key-0", "key-a", "key-b"} {
+		code, sees := postMCPToolsList(t, s, key)
+		if code == http.StatusOK && !sees {
+			t.Fatalf("%s is accepted but the MCP policy is on another configuration", key)
+		}
+	}
+	if code, sees := postMCPToolsList(t, s, "key-b"); code != http.StatusOK || !sees {
+		t.Fatalf("key-b after both reloads: status %d, sees %v", code, sees)
 	}
 }
