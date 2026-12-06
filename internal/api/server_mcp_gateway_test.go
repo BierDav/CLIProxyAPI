@@ -199,3 +199,16 @@ func TestMCPGatewayConfigSurvivesV8Save(t *testing.T) {
 		t.Fatalf("after save: %+v\n%s", reloaded.MCPGateway, saved)
 	}
 }
+
+// Template API keys put the proxy in safe mode; /mcp is a proxy endpoint and
+// must be blocked like /v1.
+func TestMCPGatewayBlockedInExampleAPIKeySafeMode(t *testing.T) {
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"your-api-key-1"}}}
+	cfg.MCPGateway = proxyconfig.MCPGatewayConfig{Enabled: true, Upstreams: []proxyconfig.MCPGatewayUpstream{{Name: "docs", URL: startMCPUpstream(t)}}}
+	s := newTestServerWithConfig(t, cfg, WithExampleAPIKeySafeMode())
+	t.Cleanup(s.closeMCPGateway)
+	recorder := postMCPInitialize(t, s, "your-api-key-1")
+	if recorder.Code != http.StatusForbidden || recorder.Header().Get("X-CPA-SAFE-MODE") != "example-api-key" {
+		t.Fatalf("status = %d headers = %v body = %s", recorder.Code, recorder.Header(), recorder.Body.String())
+	}
+}

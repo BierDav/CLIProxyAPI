@@ -21,37 +21,78 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// Gateway holds the upstreams and serves the MCP endpoint.
-type Gateway struct {
-	mu        sync.RWMutex
+// maxBackgroundRefreshes bounds concurrent background tool-list refreshes.
+const maxBackgroundRefreshes = 4
+
+// generation is one applied configuration: the access policy and the
+// upstreams it governs. A request uses a single generation throughout.
+type generation struct {
 	settings  settings
 	upstreams map[string]*upstream
-	closed    bool
-
-	handler http.Handler
 }
 
-// New returns a gateway configured from cfg.
-func New(cfg config.MCPGatewayConfig) *Gateway {
-	g := &Gateway{upstreams: make(map[string]*upstream)}
+func (gen *generation) allowedUpstreams(principal Principal) []*upstream {
+	out := make([]*upstream, 0, len(gen.upstreams))
+	for name, u := range gen.upstreams {
+		if gen.settings.allows(principal, name) {
+			out = append(out, u)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name() < out[j].name() })
+	return out
+}
+
+func (gen *generation) lookupUpstream(principal Principal, name string) (*upstream, bool) {
+	u, ok := gen.upstreams[name]
+	if !ok || !gen.settings.allows(principal, name) {
+		return nil, false
+	}
+	return u, true
+}
+
+// Gateway holds the upstreams and serves the MCP endpoint.
+type Gateway struct {
+	mu       sync.RWMutex
+	gen      *generation
+	closed   bool
+	retiring sync.WaitGroup // upstreams removed by a reload, still closing
+
+	connectTimeout time.Duration
+	refreshSem     chan struct{}
+	handler        http.Handler
+}
+
+// New returns a gateway configured from cfg. clientKeys are the config API
+// keys of the same configuration (see settings.clientKeys).
+func New(cfg config.MCPGatewayConfig, clientKeys []string) *Gateway {
+	return newGateway(cfg, clientKeys, defaultConnectTimeout)
+}
+
+func newGateway(cfg config.MCPGatewayConfig, clientKeys []string, connectTimeout time.Duration) *Gateway {
+	g := &Gateway{
+		gen:            &generation{upstreams: map[string]*upstream{}},
+		connectTimeout: connectTimeout,
+		refreshSem:     make(chan struct{}, maxBackgroundRefreshes),
+	}
 	g.handler = mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 		// The endpoint always requires a client API key, and it usually runs
 		// behind an ingress or sidecar that connects over loopback with the
-		// public Host header, which this check would reject.
+		// public Host header, which this check would reject. Validate the
+		// public Host and Origin at the ingress instead.
 		DisableLocalhostProtection: true,
 	})
-	g.Apply(cfg)
+	g.Apply(cfg, clientKeys)
 	return g
 }
 
 // Apply reconciles the gateway with a new configuration. Unchanged upstreams
-// keep their sessions; removed or reconnected ones are closed.
-func (g *Gateway) Apply(cfg config.MCPGatewayConfig) {
+// keep their sessions; removed or reconnected ones are retired.
+func (g *Gateway) Apply(cfg config.MCPGatewayConfig, clientKeys []string) {
 	if g == nil {
 		return
 	}
-	next, errs := normalizeSettings(cfg)
+	next, errs := normalizeSettings(cfg, clientKeys)
 	for _, errSetting := range errs {
 		log.WithField("component", "mcp-gateway").Warnf("mcp gateway: ignoring invalid configuration: %v", errSetting)
 	}
@@ -59,7 +100,6 @@ func (g *Gateway) Apply(cfg config.MCPGatewayConfig) {
 		next.upstreams = nil
 	}
 
-	var stale []*upstream
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
@@ -67,46 +107,53 @@ func (g *Gateway) Apply(cfg config.MCPGatewayConfig) {
 	}
 	upstreams := make(map[string]*upstream, len(next.upstreams))
 	for _, spec := range next.upstreams {
-		if current, ok := g.upstreams[spec.Name]; ok && sameConnection(current.spec, spec) {
+		if current, ok := g.gen.upstreams[spec.Name]; ok && sameConnection(current.spec, spec) {
 			current.update(spec, next.toolTTL)
 			upstreams[spec.Name] = current
 			continue
 		}
-		upstreams[spec.Name] = newUpstream(spec, next.toolTTL)
+		upstreams[spec.Name] = newUpstream(spec, next.toolTTL, g.connectTimeout, g.refreshSem)
 	}
-	for name, current := range g.upstreams {
+	for name, current := range g.gen.upstreams {
 		if upstreams[name] != current {
-			stale = append(stale, current)
+			g.retire(current)
 		}
 	}
-	g.settings = next
-	g.upstreams = upstreams
+	g.gen = &generation{settings: next, upstreams: upstreams}
 	g.mu.Unlock()
-
-	for _, u := range stale {
-		go u.close()
-	}
 }
 
-// Close disconnects every upstream and stops stdio processes.
+// retire closes u in the background; Close waits for it. Callers hold g.mu.
+func (g *Gateway) retire(u *upstream) {
+	g.retiring.Add(1)
+	go func() {
+		defer g.retiring.Done()
+		u.close()
+	}()
+}
+
+// Close disconnects every upstream, stops stdio processes and waits for
+// upstreams retired by earlier reloads.
 func (g *Gateway) Close() {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	g.closed = true
-	upstreams := g.upstreams
-	g.upstreams = nil
-	g.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, u := range upstreams {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			u.close()
-		}()
+	if !g.closed {
+		g.closed = true
+		for _, u := range g.gen.upstreams {
+			g.retire(u)
+		}
+		g.gen = &generation{settings: g.gen.settings, upstreams: map[string]*upstream{}}
 	}
-	wg.Wait()
+	g.mu.Unlock()
+	g.retiring.Wait()
+}
+
+func (g *Gateway) current() *generation {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.gen
 }
 
 // Enabled reports whether the endpoint is enabled.
@@ -116,19 +163,19 @@ func (g *Gateway) Enabled() bool {
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return g.settings.enabled && !g.closed
+	return g.gen.settings.enabled && !g.closed
 }
 
 type principalKey struct{}
 
-// ServeHTTP serves the MCP endpoint for an authenticated principal (the client
-// API key as resolved by the access manager). An empty principal is rejected.
-func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal string) {
+// ServeHTTP serves the MCP endpoint for an authenticated principal. An empty
+// key is rejected.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Principal) {
 	if !g.Enabled() {
 		http.Error(w, "MCP gateway is not enabled", http.StatusNotFound)
 		return
 	}
-	if principal == "" {
+	if principal.Key == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp"`)
 		http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
 		return
@@ -137,9 +184,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal st
 }
 
 // serverFor builds the per-request server. Stateless mode gives every request
-// its own session, so the principal is bound here rather than looked up later.
+// its own session, so the principal and the configuration generation are
+// bound here: list and call in one request see the same policy.
 func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
-	principal, _ := r.Context().Value(principalKey{}).(string)
+	principal, _ := r.Context().Value(principalKey{}).(Principal)
+	gen := g.current()
 	server := mcp.NewServer(&mcp.Implementation{Name: "cliproxy-mcp-gateway", Version: "1"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
@@ -147,13 +196,13 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "tools/list":
-				return g.listTools(ctx, principal), nil
+				return listTools(ctx, gen, principal), nil
 			case "tools/call":
 				call, ok := req.(*mcp.CallToolRequest)
 				if !ok || call.Params == nil {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing tool call parameters"}
 				}
-				return g.callTool(ctx, principal, call.Params)
+				return callTool(ctx, gen, principal, call.Params)
 			}
 			return next(ctx, method, req)
 		}
@@ -161,45 +210,18 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	return server
 }
 
-// allowedUpstreams returns the upstreams principal may use, sorted by name.
-func (g *Gateway) allowedUpstreams(principal string) []*upstream {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	out := make([]*upstream, 0, len(g.upstreams))
-	for name, u := range g.upstreams {
-		if g.settings.allows(principal, name) {
-			out = append(out, u)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].name() < out[j].name() })
-	return out
-}
-
-func (g *Gateway) lookupUpstream(principal, name string) (*upstream, bool) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	u, ok := g.upstreams[name]
-	if !ok || !g.settings.allows(principal, name) {
-		return nil, false
-	}
-	return u, true
-}
-
-// listTools aggregates the tools of every allowed upstream. An upstream that
-// cannot be reached contributes its last known tools, or none.
-func (g *Gateway) listTools(ctx context.Context, principal string) *mcp.ListToolsResult {
-	upstreams := g.allowedUpstreams(principal)
+// listTools aggregates the tools of every allowed upstream. Cached lists are
+// served at once; an upstream that cannot be reached contributes its last
+// known tools, or none.
+func listTools(ctx context.Context, gen *generation, principal Principal) *mcp.ListToolsResult {
+	upstreams := gen.allowedUpstreams(principal)
 	lists := make([][]exposedTool, len(upstreams))
 	var wg sync.WaitGroup
 	for i, u := range upstreams {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tools, errList := u.listTools(ctx)
-			if errList != nil {
-				log.WithFields(log.Fields{"component": "mcp-gateway", "upstream": u.name()}).Debugf("mcp gateway: tools/list served from cache: %v", errList)
-			}
-			lists[i] = tools
+			lists[i] = u.listTools(ctx)
 		}()
 	}
 	wg.Wait()
@@ -222,14 +244,18 @@ const (
 	outcomeCanceled      = "canceled"
 )
 
-func (g *Gateway) callTool(ctx context.Context, principal string, params *mcp.CallToolParamsRaw) (*mcp.CallToolResult, error) {
+func unknownTool(name string) error {
+	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", name)}
+}
+
+func callTool(ctx context.Context, gen *generation, principal Principal, params *mcp.CallToolParamsRaw) (*mcp.CallToolResult, error) {
 	start := time.Now()
 	upstreamName, _ := splitToolName(params.Name)
 	outcome := outcomeOK
 	defer func() {
 		log.WithFields(log.Fields{
 			"component":   "mcp-gateway",
-			"key_id":      KeyID(principal),
+			"key_id":      KeyID(principal.Key),
 			"upstream":    upstreamName,
 			"tool":        params.Name,
 			"duration_ms": time.Since(start).Milliseconds(),
@@ -237,20 +263,20 @@ func (g *Gateway) callTool(ctx context.Context, principal string, params *mcp.Ca
 		}).Info("mcp tool call")
 	}()
 
-	u, ok := g.lookupUpstream(principal, upstreamName)
+	u, ok := gen.lookupUpstream(principal, upstreamName)
 	if !ok {
 		// Unknown and forbidden upstreams look the same to the client.
 		outcome = outcomeUnknownTool
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", params.Name)}
+		return nil, unknownTool(params.Name)
 	}
 	original, found, errResolve := u.resolveTool(ctx, params.Name)
 	if errResolve != nil && !found {
 		outcome = classifyError(ctx, errResolve)
-		return upstreamErrorResult(upstreamName, errResolve), nil
+		return u.errorResult(errResolve), nil
 	}
 	if !found {
 		outcome = outcomeUnknownTool
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: fmt.Sprintf("unknown tool %q", params.Name)}
+		return nil, unknownTool(params.Name)
 	}
 
 	forward := &mcp.CallToolParams{Meta: forwardableMeta(params.Meta), Name: original}
@@ -260,7 +286,7 @@ func (g *Gateway) callTool(ctx context.Context, principal string, params *mcp.Ca
 	result, errCall := u.callTool(ctx, forward)
 	if errCall != nil {
 		outcome = classifyError(ctx, errCall)
-		return upstreamErrorResult(upstreamName, errCall), nil
+		return u.errorResult(errCall), nil
 	}
 	if result.IsError {
 		outcome = outcomeToolError
@@ -296,23 +322,32 @@ func classifyError(ctx context.Context, err error) string {
 	}
 }
 
-// upstreamErrorResult reports an unreachable or failing upstream as a tool
-// error, so the client's model sees it instead of a protocol failure.
-func upstreamErrorResult(upstream string, err error) *mcp.CallToolResult {
+// errorResult reports an unreachable or failing upstream as a tool error, so
+// the client's model sees it instead of a protocol failure. The text is
+// classified and redacted: it never carries configured secrets or URL
+// credentials, and upstream error text is shortened.
+func (u *upstream) errorResult(err error) *mcp.CallToolResult {
 	var wireErr *jsonrpc.Error
-	text := fmt.Sprintf("MCP upstream %q is unavailable: %v", upstream, err)
-	if errors.As(err, &wireErr) {
-		text = fmt.Sprintf("MCP upstream %q rejected the call: %s", upstream, wireErr.Message)
+	var text string
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		text = fmt.Sprintf("MCP upstream %q did not answer in time", u.id)
+	case errors.Is(err, errUpstreamClosed):
+		text = fmt.Sprintf("MCP upstream %q was removed from the configuration", u.id)
+	case errors.As(err, &wireErr):
+		text = fmt.Sprintf("MCP upstream %q rejected the call (code %d): %s", u.id, wireErr.Code, u.redact.text(wireErr.Message))
+	default:
+		text = fmt.Sprintf("MCP upstream %q is unavailable: %s", u.id, u.redact.error(err))
 	}
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
 // KeyID identifies a client API key in logs without revealing it.
-func KeyID(principal string) string {
-	if principal == "" {
+func KeyID(key string) string {
+	if key == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(principal))
+	sum := sha256.Sum256([]byte(key))
 	return "sha256:" + hex.EncodeToString(sum[:6])
 }
 
@@ -329,13 +364,10 @@ func (g *Gateway) Status() Status {
 		return Status{Upstreams: []upstreamStatus{}}
 	}
 	g.mu.RLock()
-	out := Status{Enabled: g.settings.enabled && !g.closed, ToolCacheTTL: g.settings.toolTTL.String(), Upstreams: []upstreamStatus{}}
-	upstreams := make([]*upstream, 0, len(g.upstreams))
-	for _, u := range g.upstreams {
-		upstreams = append(upstreams, u)
-	}
+	gen, closed := g.gen, g.closed
 	g.mu.RUnlock()
-	for _, u := range upstreams {
+	out := Status{Enabled: gen.settings.enabled && !closed, ToolCacheTTL: gen.settings.toolTTL.String(), Upstreams: []upstreamStatus{}}
+	for _, u := range gen.upstreams {
 		out.Upstreams = append(out.Upstreams, u.status())
 	}
 	sort.Slice(out.Upstreams, func(i, j int) bool { return out.Upstreams[i].Name < out.Upstreams[j].Name })

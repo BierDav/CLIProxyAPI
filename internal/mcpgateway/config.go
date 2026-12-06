@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 )
 
 const (
@@ -32,6 +33,11 @@ type upstreamSpec struct {
 	Include   []string
 	Exclude   []string
 	Timeout   time.Duration
+	// InferenceEgress opts the upstream's HTTP dials into the HA drain mark.
+	InferenceEgress bool
+	// secrets are the resolved values that must never reach logs, status or
+	// clients: header values, env values and URL credentials.
+	secrets []string
 }
 
 // settings is the validated gateway configuration.
@@ -42,6 +48,18 @@ type settings struct {
 	// keys maps a principal to the upstreams it may use. A principal that is
 	// not in the map may use every upstream.
 	keys map[string]map[string]bool
+	// clientKeys are the config API keys of the same configuration generation.
+	// A config-key principal outside this set authenticated against a different
+	// generation (a reload is in progress) and is denied, so a newly added key
+	// never runs ahead of its allowlist.
+	clientKeys map[string]bool
+}
+
+// Principal is an authenticated client: the key and the access provider that
+// accepted it.
+type Principal struct {
+	Key      string
+	Provider string
 }
 
 // expandEnvRefs replaces ${NAME} with the environment variable NAME. Unlike
@@ -86,6 +104,8 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 		Transport: strings.ToLower(strings.TrimSpace(raw.Transport)),
 		Include:   slices.Clone(raw.IncludeTools),
 		Exclude:   slices.Clone(raw.ExcludeTools),
+
+		InferenceEgress: raw.InferenceEgress,
 	}
 	if !validUpstreamName(spec.Name) {
 		return spec, fmt.Errorf("upstream name %q must be 1-%d letters, digits or '-'", raw.Name, maxUpstreamNameLength)
@@ -106,11 +126,25 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 		if errParse != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return spec, fmt.Errorf("upstream %q needs an http(s) url", spec.Name)
 		}
+		if parsed.User != nil {
+			if password, ok := parsed.User.Password(); ok {
+				spec.secrets = append(spec.secrets, password)
+			}
+			spec.secrets = append(spec.secrets, parsed.User.Username())
+		}
+		for _, values := range parsed.Query() {
+			spec.secrets = append(spec.secrets, values...)
+		}
 		if len(raw.Headers) > 0 {
 			spec.Headers = make(map[string]string, len(raw.Headers))
 			for key, value := range raw.Headers {
 				if key = strings.TrimSpace(key); key != "" {
-					spec.Headers[key] = expandEnvRefs(value)
+					resolved := expandEnvRefs(value)
+					spec.Headers[key] = resolved
+					spec.secrets = append(spec.secrets, resolved)
+					if _, token, found := strings.Cut(resolved, " "); found {
+						spec.secrets = append(spec.secrets, strings.TrimSpace(token))
+					}
 				}
 			}
 		}
@@ -121,7 +155,9 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 		}
 		spec.Args = slices.Clone(raw.Args)
 		for key, value := range raw.Env {
-			spec.Env = append(spec.Env, key+"="+expandEnvRefs(value))
+			resolved := expandEnvRefs(value)
+			spec.Env = append(spec.Env, key+"="+resolved)
+			spec.secrets = append(spec.secrets, resolved)
 		}
 		slices.Sort(spec.Env)
 	default:
@@ -132,9 +168,14 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 
 // normalizeSettings validates cfg. Invalid upstreams are reported and skipped
 // so that one bad entry does not take the others down.
-func normalizeSettings(cfg config.MCPGatewayConfig) (settings, []error) {
+func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settings, []error) {
 	var errs []error
-	out := settings{enabled: cfg.Enabled}
+	out := settings{enabled: cfg.Enabled, clientKeys: make(map[string]bool, len(clientKeys))}
+	for _, key := range clientKeys {
+		if key = strings.TrimSpace(key); key != "" {
+			out.clientKeys[key] = true
+		}
+	}
 	ttl, errTTL := parseDuration("tool-cache-ttl", cfg.ToolCacheTTL, defaultToolCacheTTL)
 	if errTTL != nil {
 		errs = append(errs, errTTL)
@@ -182,9 +223,14 @@ func normalizeSettings(cfg config.MCPGatewayConfig) (settings, []error) {
 }
 
 // allows reports whether principal may use the upstream.
-func (s *settings) allows(principal, upstream string) bool {
-	allowed, restricted := s.keys[principal]
-	return !restricted || allowed[upstream]
+func (s *settings) allows(principal Principal, upstream string) bool {
+	if allowed, restricted := s.keys[principal.Key]; restricted {
+		return allowed[upstream]
+	}
+	if principal.Provider == sdkaccess.DefaultAccessProviderName && !s.clientKeys[principal.Key] {
+		return false
+	}
+	return true
 }
 
 // toolVisible applies the include and exclude lists to an upstream tool name.

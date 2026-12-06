@@ -67,7 +67,17 @@ summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP se
 paths = [
   "internal/mcpgateway/**",
   "internal/api/server_mcp_gateway*.go",
+  "internal/api/server.go",
+  "internal/api/server_management.go",
+  "internal/api/server_middleware.go",
+  "internal/api/server_reload.go",
+  "internal/api/server_routes.go",
+  "internal/config/config.go",
+  "internal/config/config_v8.go",
   "internal/config/mcp_gateway.go",
+  "config.example.yaml",
   "docs/mcp-gateway.md",
+  "go.mod",
+  "go.sum",
 ]
-tests = ["go test ./internal/mcpgateway/... && go test ./internal/api/ -run MCPGateway"]
+tests = ["go test ./internal/mcpgateway/... ./internal/config/... && go test ./internal/api/ -run MCPGateway"]

@@ -1,12 +1,15 @@
 package mcpgateway
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,13 +17,42 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-const stdioHelperEnv = "MCPGATEWAY_TEST_STDIO_UPSTREAM"
+const (
+	stdioHelperEnv = "MCPGATEWAY_TEST_STDIO_UPSTREAM"
+	stdioFreezeEnv = "MCPGATEWAY_TEST_STDIO_FREEZE"
+)
+
+type freezableReader struct {
+	frozen *atomic.Bool
+	r      io.ReadCloser
+}
+
+func (f *freezableReader) Read(p []byte) (int, error) {
+	if f.frozen.Load() {
+		// A sleep, not select{}: the runtime would report a deadlock and exit.
+		time.Sleep(time.Hour)
+	}
+	return f.r.Read(p)
+}
+
+func (f *freezableReader) Close() error { return f.r.Close() }
 
 // TestMain lets the test binary double as a stdio upstream MCP server.
 func TestMain(m *testing.M) {
 	if name := os.Getenv(stdioHelperEnv); name != "" {
 		server := newUpstreamMCPServer(name)
-		if errRun := server.Run(context.Background(), &mcp.StdioTransport{}); errRun != nil {
+		var transport mcp.Transport = &mcp.StdioTransport{}
+		if os.Getenv(stdioFreezeEnv) != "" {
+			// "freeze" makes the process stop reading stdin for good, like a
+			// wedged stdio server.
+			var frozen atomic.Bool
+			mcp.AddTool(server, &mcp.Tool{Name: "freeze"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				frozen.Store(true)
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "frozen"}}}, nil, nil
+			})
+			transport = &mcp.IOTransport{Reader: &freezableReader{frozen: &frozen, r: os.Stdin}, Writer: os.Stdout}
+		}
+		if errRun := server.Run(context.Background(), transport); errRun != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -54,6 +86,11 @@ type testUpstream struct {
 	http   *httptest.Server
 }
 
+// newTestGateway builds a gateway with a short connect timeout.
+func newTestGateway(cfg config.MCPGatewayConfig) *Gateway {
+	return newGateway(cfg, nil, 5*time.Second)
+}
+
 func startHTTPUpstream(t *testing.T, name string) *testUpstream {
 	t.Helper()
 	server := newUpstreamMCPServer(name)
@@ -77,7 +114,7 @@ func httpUpstreamConfig(name, url string) config.MCPGatewayUpstream {
 func startGateway(t *testing.T, g *Gateway) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		g.ServeHTTP(w, r, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		g.ServeHTTP(w, r, Principal{Key: strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")})
 	}))
 	t.Cleanup(func() {
 		server.CloseClientConnections()
@@ -153,7 +190,7 @@ func callText(t *testing.T, session *mcp.ClientSession, name string, args any) (
 // stateless endpoint, which never issues an Mcp-Session-Id.
 func TestGatewayServesLegacyProtocolClients(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
 	url := startGateway(t, g).URL
 	for _, version := range []string{"2025-03-26", "2025-06-18", "2025-11-25"} {
 		session := connectClientVersion(t, url, "key", version)
@@ -169,7 +206,7 @@ func TestGatewayServesLegacyProtocolClients(t *testing.T) {
 func TestGatewayNamespacesAndRoutesTools(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
 	beta := startHTTPUpstream(t, "beta")
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{
 		httpUpstreamConfig("alpha", alpha.http.URL),
 		httpUpstreamConfig("beta", beta.http.URL),
 	}})
@@ -200,7 +237,7 @@ func TestGatewayIncludeExcludeTools(t *testing.T) {
 	alphaCfg.IncludeTools = []string{"echo"}
 	betaCfg := httpUpstreamConfig("beta", beta.http.URL)
 	betaCfg.ExcludeTools = []string{"block", "dotted.name"}
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg, betaCfg}})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg, betaCfg}})
 	session := connectClient(t, startGateway(t, g).URL, "key")
 	if got := toolNames(t, session); !slices.Equal(got, []string{"alpha__echo", "beta__echo"}) {
 		t.Fatalf("tools = %v", got)
@@ -213,7 +250,7 @@ func TestGatewayIncludeExcludeTools(t *testing.T) {
 func TestGatewayKeyAllowlist(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
 	beta := startHTTPUpstream(t, "beta")
-	g := New(config.MCPGatewayConfig{
+	g := newTestGateway(config.MCPGatewayConfig{
 		Enabled: true,
 		Upstreams: []config.MCPGatewayUpstream{
 			httpUpstreamConfig("alpha", alpha.http.URL),
@@ -248,17 +285,17 @@ func TestGatewayKeyAllowlist(t *testing.T) {
 }
 
 func TestGatewayRejectsMissingPrincipalAndDisabled(t *testing.T) {
-	g := New(config.MCPGatewayConfig{Enabled: true})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true})
 	defer g.Close()
 	recorder := httptest.NewRecorder()
-	g.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}")), "")
+	g.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}")), Principal{})
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", recorder.Code)
 	}
 
-	g.Apply(config.MCPGatewayConfig{Enabled: false})
+	g.Apply(config.MCPGatewayConfig{Enabled: false}, nil)
 	recorder = httptest.NewRecorder()
-	g.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}")), "key")
+	g.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("{}")), Principal{Key: "key"})
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("disabled status = %d, want 404", recorder.Code)
 	}
@@ -271,7 +308,7 @@ func TestGatewayKeepsWorkingWhenAnUpstreamIsDown(t *testing.T) {
 	deadURL := dead.URL
 	dead.Close()
 
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{
 		httpUpstreamConfig("alpha", alpha.http.URL),
 		httpUpstreamConfig("beta", beta.http.URL),
 		httpUpstreamConfig("dead", deadURL),
@@ -314,16 +351,16 @@ func TestGatewayHotReloadAddsAndRemovesUpstreams(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
 	beta := startHTTPUpstream(t, "beta")
 	alphaCfg := httpUpstreamConfig("alpha", alpha.http.URL)
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg}})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg}})
 	session := connectClient(t, startGateway(t, g).URL, "key")
 
 	if got := toolNames(t, session); len(got) != 3 {
 		t.Fatalf("before reload: %v", got)
 	}
-	alphaBefore := g.upstreams["alpha"]
+	alphaBefore := g.gen.upstreams["alpha"]
 
-	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg, httpUpstreamConfig("beta", beta.http.URL)}})
-	if g.upstreams["alpha"] != alphaBefore {
+	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{alphaCfg, httpUpstreamConfig("beta", beta.http.URL)}}, nil)
+	if g.gen.upstreams["alpha"] != alphaBefore {
 		t.Fatal("unchanged upstream was replaced on reload")
 	}
 	if got := toolNames(t, session); len(got) != 6 {
@@ -333,7 +370,7 @@ func TestGatewayHotReloadAddsAndRemovesUpstreams(t *testing.T) {
 		t.Fatalf("beta__echo = %q", text)
 	}
 
-	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("beta", beta.http.URL)}})
+	g.Apply(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("beta", beta.http.URL)}}, nil)
 	got := toolNames(t, session)
 	if len(got) != 3 || !strings.HasPrefix(got[0], "beta__") {
 		t.Fatalf("after removing alpha: %v", got)
@@ -345,7 +382,7 @@ func TestGatewayHotReloadAddsAndRemovesUpstreams(t *testing.T) {
 
 func TestGatewayRefreshesOnToolListChanged(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
 	session := connectClient(t, startGateway(t, g).URL, "key")
 	if got := toolNames(t, session); len(got) != 3 {
 		t.Fatalf("tools = %v", got)
@@ -366,31 +403,57 @@ func TestGatewayRefreshesOnToolListChanged(t *testing.T) {
 
 func TestGatewayToolCacheTTL(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
-	g := New(config.MCPGatewayConfig{Enabled: true, ToolCacheTTL: "1m", Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
+	var lists atomic.Int32
+	counting := httptest.NewServer(countToolsList(&lists, alpha.http.Config.Handler, nil))
+	t.Cleanup(func() { counting.CloseClientConnections(); counting.Close() })
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, ToolCacheTTL: "1m", Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", counting.URL)}})
 	defer g.Close()
-	u := g.upstreams["alpha"]
-	now := time.Unix(1_700_000_000, 0)
-	u.now = func() time.Time { return now }
+	u := g.gen.upstreams["alpha"]
+	var clock atomic.Int64
+	clock.Store(time.Unix(1_700_000_000, 0).UnixNano())
+	u.now = func() time.Time { return time.Unix(0, clock.Load()) }
 
 	ctx := context.Background()
-	if _, errList := u.listTools(ctx); errList != nil {
-		t.Fatal(errList)
+	if tools := u.listTools(ctx); len(tools) != 3 {
+		t.Fatalf("first discovery: %d tools", len(tools))
 	}
-	// Remove a tool without notifying sessions, as an upstream without
-	// list_changed support would.
-	alpha.server.RemoveTools("block")
-	u.mu.Lock()
-	u.toolsStale = false
-	u.mu.Unlock()
+	if tools := u.listTools(ctx); len(tools) != 3 || lists.Load() != 1 {
+		t.Fatalf("within TTL: %d tools, %d upstream lists; want cached", len(tools), lists.Load())
+	}
+	clock.Add(int64(2 * time.Minute))
+	if tools := u.listTools(ctx); len(tools) != 3 {
+		t.Fatalf("after TTL the cached list is served at once, got %d tools", len(tools))
+	}
+	waitFor(t, "background refresh after TTL", func() bool { return lists.Load() == 2 })
+}
 
-	tools, _ := u.listTools(ctx)
-	if len(tools) != 3 {
-		t.Fatalf("within TTL: %d tools, want cached 3", len(tools))
-	}
-	now = now.Add(2 * time.Minute)
-	tools, _ = u.listTools(ctx)
-	if len(tools) != 2 {
-		t.Fatalf("after TTL: %d tools, want refreshed 2", len(tools))
+// countToolsList counts tools/list requests and, while hang is set, holds them
+// until the client gives up.
+func countToolsList(count *atomic.Int32, next http.Handler, hang *atomic.Bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(`"tools/list"`)) {
+				count.Add(1)
+				if hang != nil && hang.Load() {
+					<-r.Context().Done()
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -398,11 +461,11 @@ func TestGatewayToolCallTimeoutIsAToolError(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
 	cfg := httpUpstreamConfig("alpha", alpha.http.URL)
 	cfg.Timeout = "200ms"
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{cfg}})
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{cfg}})
 	session := connectClient(t, startGateway(t, g).URL, "key")
 	toolNames(t, session)
 	text, isErr := callText(t, session, "alpha__block", nil)
-	if !isErr || !strings.Contains(text, "deadline") {
+	if !isErr || !strings.Contains(text, "did not answer in time") {
 		t.Fatalf("blocked call = %q (isError %v), want a timeout tool error", text, isErr)
 	}
 }
@@ -412,7 +475,7 @@ func TestGatewayStdioUpstream(t *testing.T) {
 	if errExe != nil {
 		t.Skipf("no test executable: %v", errExe)
 	}
-	g := New(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{{
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{{
 		Name:      "local",
 		Transport: "stdio",
 		Command:   executable,
