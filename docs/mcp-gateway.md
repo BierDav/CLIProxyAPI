@@ -215,6 +215,11 @@ The gateway writes workspace-mcp's credential file into the state directory
 before each start; workspace-mcp refreshes access tokens itself.
 `start_google_auth` is hidden.
 
+workspace-mcp's single-user mode still lists `user_google_email` as a required
+argument of every tool. The gateway removes it from the exposed input schemas
+and sets it to the linked account's address on every call, overriding any
+value the client sends, so clients never ask for it.
+
 ### Mailboxes
 
 Each account has an alias (letters, digits, `_`, `-`; it names the account in
