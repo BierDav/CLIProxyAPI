@@ -268,13 +268,56 @@ download URLs that carry the token and are hidden, along with its setup tools.
 
 ### Running the connector servers
 
-The image contains `workspace-mcp`, `mailbox-mcp` and `moodle-mcp` on the
+The image contains `workspace-mcp`, `mailbox-mcp`, `moodle-mcp` and `ghome` on the
 `PATH`; `command`, `args`, `env`, `include-tools`, `exclude-tools` and
 `timeout` under a connector override the defaults, and `name` renames its
 upstream. Generated files live under `connectors.state-dir` (default: a
 directory in the system temp directory), mode 0600, and are rewritten from the
 configuration, so the directory needs no persistence. Each replica runs its own
 copy of every stdio server. `disabled: true` keeps an account without serving it.
+
+### Google Home (ghome)
+
+Google's own Home MCP server (`https://home.googleapis.com/mcp`) needs a
+Google Home Premium Advanced subscription. Without one, the image bundles
+[ghome](https://github.com/piekstra/google-home-cli) 0.10.0 (MIT), which speaks
+to the Google Home app's private API. It is not a connector: configure it as a
+`stdio` upstream. Its tools are `ghome_devices`, `ghome_device_state`,
+`ghome_device_set` (one light, plug or switch: power, brightness, color,
+color temperature) and `ghome_room_lights` (a room's lights). Thermostats,
+locks, speakers and routines are not offered. Google can change or close the
+private API at any time.
+
+```yaml
+mcp-gateway:
+  upstreams:
+    - name: "googlehome"
+      transport: "stdio"
+      command: "ghome"
+      args: ["mcp"]
+      timeout: "60s"
+      env:
+        GHOME_MASTER_TOKEN: "${GHOME_MASTER_TOKEN}"
+        GHOME_USERNAME: "${GHOME_USERNAME}"
+        GHOME_ANDROID_ID: "${GHOME_ANDROID_ID}"
+```
+
+The image's ghome is patched (`internal/mcpgateway/ghome/env-credential.patch`)
+to take its credential from the environment instead of the OS keychain, which a
+container doesn't have: `GHOME_MASTER_TOKEN` (an `aas_et/…` gpsoauth master
+token), `GHOME_USERNAME` (the Google account) and `GHOME_ANDROID_ID` (the
+device id the token was minted for). It mints the hour-long bearer from the
+master token itself and keeps it in memory.
+
+To get the three values, on a computer with a keychain: `ghome config set
+username <account>`, then `ghome auth login` and paste the `oauth_token`
+cookie from a sign-in at `https://accounts.google.com/EmbeddedSetup`. The
+master token is the `master` field of the keychain item `piekstra.ghome` /
+`<account>`, and `android_id` is in ghome's `config.json` (`ghome config
+path`). A master token acts as the whole Google account and does not expire
+until the account's password changes or the device is removed at
+myaccount.google.com. Keep it in a Secret that the proxy gets as an
+environment variable, never in `config.yaml`.
 
 ## Gateway tools (hub)
 

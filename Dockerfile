@@ -45,9 +45,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 RUN git clone https://github.com/Faixiang/Moodle-MCP /src && cd /src && git checkout --detach "${MOODLE_MCP_COMMIT}" \
     && mkdir -p /opt/moodle-mcp && cp server.py LICENSE /opt/moodle-mcp/
 
+# ghome (github.com/piekstra/google-home-cli, 0.10.0), MIT: Google Home over the
+# Home app's private API, as the upstream "googlehome" (docs/mcp-gateway.md,
+# "Google Home"). Patched to take its credential from GHOME_MASTER_TOKEN, since
+# the container has no keychain.
+FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS ghome
+ARG GHOME_COMMIT=ae82aa51c4395df2487d0f47934405ce0e39f9e8
+RUN apt-get update && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config && rm -rf /var/lib/apt/lists/*
+COPY internal/mcpgateway/ghome/env-credential.patch /tmp/env-credential.patch
+RUN git clone https://github.com/piekstra/google-home-cli /src && cd /src && git checkout --detach "${GHOME_COMMIT}" \
+    && git apply /tmp/env-credential.patch \
+    && cargo build --release --locked --bin ghome \
+    && mkdir -p /opt/ghome && cp target/release/ghome LICENSE /opt/ghome/
+
 FROM debian:bookworm
 
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates libdbus-1-3 && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir /CLIProxyAPI
 
@@ -56,11 +69,13 @@ COPY --from=builder ./app/CLIProxyAPI /CLIProxyAPI/CLIProxyAPI
 COPY config.example.yaml /CLIProxyAPI/config.example.yaml
 
 COPY --from=moodle-mcp /opt/moodle-mcp /opt/moodle-mcp
+COPY --from=ghome /opt/ghome /opt/ghome
 COPY --from=mailbox-mcp /usr/local/bin/node /usr/local/bin/node
 COPY --from=mailbox-mcp /opt/mailbox-mcp /opt/mailbox-mcp
 COPY --from=workspace-mcp /opt/python /opt/python
 COPY --from=workspace-mcp /opt/uv-tools /opt/uv-tools
 RUN ln -s /opt/uv-tools/workspace-mcp/bin/workspace-mcp /usr/local/bin/workspace-mcp \
+    && ln -s /opt/ghome/ghome /usr/local/bin/ghome \
     && printf '#!/bin/sh\nexec /usr/local/bin/node /opt/mailbox-mcp/dist/server.js "$@"\n' > /usr/local/bin/mailbox-mcp \
     && printf '#!/bin/sh\nexec /opt/python/python3 /opt/moodle-mcp/server.py "$@"\n' > /usr/local/bin/moodle-mcp \
     && chmod 755 /usr/local/bin/mailbox-mcp /usr/local/bin/moodle-mcp
