@@ -1,3 +1,91 @@
+diff --git a/src/mcp.rs b/src/mcp.rs
+index 4bbc2f9..ee71bad 100644
+--- a/src/mcp.rs
++++ b/src/mcp.rs
+@@ -43,8 +43,22 @@ pub const SET_TOOL: &str = "ghome_device_set";
+ pub const ROOM_TOOL: &str = "ghome_room_lights";
+ 
+ /// How long before each read-back. A `GetTraits` straight after a command still shows the old
+-/// value for a second or so (docs/api.md).
+-const READ_BACK_WAITS: [Duration; 2] = [Duration::from_millis(1500), Duration::from_secs(3)];
++/// value for a second or so (docs/api.md), but often not: the first look comes early, and the
++/// second at the 1.5 s the first used to wait.
++const READ_BACK_WAITS: [Duration; 3] = [
++    Duration::from_millis(700),
++    Duration::from_millis(800),
++    Duration::from_secs(3),
++];
++
++/// How long a server (`ghome mcp`, a long-lived process) goes by the home graph it read: every
++/// call needs it to find devices and rooms by name, and reading it takes most of a second.
++const HOMES_FRESH: Duration = Duration::from_secs(1800);
++
++/// The home graph last read: when, from where (the API's base) and for which home (`config set
++/// home`).
++type KeptHomes = (std::time::Instant, String, Option<String>, Vec<Home>);
++static HOMES: std::sync::Mutex<Option<KeptHomes>> = std::sync::Mutex::new(None);
+ 
+ /// The device types a tool may change. Google also lists locks, garage doors, security systems,
+ /// cameras and appliances, some with the same power trait, which are not for a tool to act on.
+@@ -158,6 +172,23 @@ pub struct LivePlatform {
+ }
+ 
+ impl LivePlatform {
++    /// The account's homes as Google has them now ([`Platform::homes`] keeps them a while).
++    fn read_homes(&self) -> Result<Vec<Home>, CliError> {
++        let raw = self.rpc(foyer::STRUCTURES, foyer::GET_HOME_GRAPH, &json!([]))?;
++        let graph = homegraph::parse(&raw);
++        // The codec is total, so a changed shape reads as no homes, and that must not read as
++        // an empty house.
++        if graph.homes.is_empty() {
++            return Err(CliError::Upstream(
++                "Google's answer named no home, so the account has none or the answer changed \
++                 shape"
++                    .into(),
++            ));
++        }
++        let selected = graph.select_home(self.home.as_deref())?;
++        Ok(selected.into_iter().cloned().collect())
++    }
++
+     fn url(&self, service: &str, method: &str) -> String {
+         format!("{}{service}/{method}", self.base)
+     }
+@@ -171,19 +202,23 @@ impl LivePlatform {
+ 
+ impl Platform for LivePlatform {
+     fn homes(&self) -> Result<Vec<Home>, CliError> {
+-        let raw = self.rpc(foyer::STRUCTURES, foyer::GET_HOME_GRAPH, &json!([]))?;
+-        let graph = homegraph::parse(&raw);
+-        // The codec is total, so a changed shape reads as no homes, and that must not read as
+-        // an empty house.
+-        if graph.homes.is_empty() {
+-            return Err(CliError::Upstream(
+-                "Google's answer named no home, so the account has none or the answer changed \
+-                 shape"
+-                    .into(),
++        if let Ok(kept) = HOMES.lock() {
++            if let Some((at, base, home, homes)) = kept.as_ref() {
++                if *base == self.base && *home == self.home && at.elapsed() < HOMES_FRESH {
++                    return Ok(homes.clone());
++                }
++            }
++        }
++        let homes = self.read_homes()?;
++        if let Ok(mut kept) = HOMES.lock() {
++            *kept = Some((
++                std::time::Instant::now(),
++                self.base.clone(),
++                self.home.clone(),
++                homes.clone(),
+             ));
+         }
+-        let selected = graph.select_home(self.home.as_deref())?;
+-        Ok(selected.into_iter().cloned().collect())
++        Ok(homes)
+     }
+ 
+     fn states(&self, ids: &[&str]) -> Result<Map<String, Value>, CliError> {
 diff --git a/src/session.rs b/src/session.rs
 index 1199563..c94c047 100644
 --- a/src/session.rs
