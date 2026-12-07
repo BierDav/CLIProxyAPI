@@ -47,14 +47,14 @@ RUN git clone https://github.com/Faixiang/Moodle-MCP /src && cd /src && git chec
 
 # ghome (github.com/piekstra/google-home-cli, 0.10.0), MIT: Google Home over the
 # Home app's private API, as the upstream "googlehome" (docs/mcp-gateway.md,
-# "Google Home"). Patched to take its credential from GHOME_MASTER_TOKEN, since
-# the container has no keychain.
+# "Google Home"). Patched (gateway.patch) to take its credential from
+# GHOME_MASTER_TOKEN, since the container has no keychain, and to answer faster.
 FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS ghome
 ARG GHOME_COMMIT=ae82aa51c4395df2487d0f47934405ce0e39f9e8
 RUN apt-get update && apt-get install -y --no-install-recommends libdbus-1-dev pkg-config && rm -rf /var/lib/apt/lists/*
-COPY internal/mcpgateway/ghome/env-credential.patch /tmp/env-credential.patch
+COPY internal/mcpgateway/ghome/gateway.patch /tmp/gateway.patch
 RUN git clone https://github.com/piekstra/google-home-cli /src && cd /src && git checkout --detach "${GHOME_COMMIT}" \
-    && git apply /tmp/env-credential.patch \
+    && git apply /tmp/gateway.patch \
     && cargo build --release --locked --bin ghome \
     && mkdir -p /opt/ghome && cp target/release/ghome LICENSE /opt/ghome/
 

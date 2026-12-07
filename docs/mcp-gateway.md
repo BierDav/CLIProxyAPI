@@ -302,12 +302,20 @@ mcp-gateway:
         GHOME_ANDROID_ID: "${GHOME_ANDROID_ID}"
 ```
 
-The image's ghome is patched (`internal/mcpgateway/ghome/env-credential.patch`)
-to take its credential from the environment instead of the OS keychain, which a
-container doesn't have: `GHOME_MASTER_TOKEN` (an `aas_et/…` gpsoauth master
-token), `GHOME_USERNAME` (the Google account) and `GHOME_ANDROID_ID` (the
-device id the token was minted for). It mints the hour-long bearer from the
-master token itself and keeps it in memory.
+The image's ghome is patched (`internal/mcpgateway/ghome/gateway.patch`):
+
+- It takes its credential from the environment instead of the OS keychain,
+  which a container doesn't have: `GHOME_MASTER_TOKEN` (an `aas_et/…` gpsoauth
+  master token), `GHOME_USERNAME` (the Google account) and `GHOME_ANDROID_ID`
+  (the device id the token was minted for). It mints the hour-long bearer from
+  the master token itself and keeps it in memory.
+- The server keeps the home graph it read for 30 minutes. Every call needs it
+  to find devices and rooms by name, and reading it takes most of a second: a
+  read after the first takes about 0.2 s instead of 1 s. A device renamed or
+  added in Google Home reaches the tools within that time.
+- After a change it reads the state back first after 0.7 s, then at 1.5 s
+  (where it used to look first) and 4.5 s, so a change Google shows quickly is
+  confirmed sooner.
 
 To get the three values, on a computer with a keychain: `ghome config set
 username <account>`, then `ghome auth login` and paste the `oauth_token`
