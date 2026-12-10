@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -277,6 +278,11 @@ func (e *CopilotExecutor) prepare(ctx context.Context, auth *cliproxyauth.Auth, 
 		stripPromptCacheOptionsDoc(doc)
 	}
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, sourceModelIDs...)
+	if to == sdktranslator.FormatOpenAIResponse {
+		if _, refused := copilotCurrentTurnOnly.Load(baseModel); refused {
+			dropAllTurnsContext(doc)
+		}
+	}
 	if restored && (doc.Get("model").Type != ojson.String || doc.Get("model").String() != baseModel) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: private replay cannot be sent to a different model"}
 	}
@@ -331,6 +337,39 @@ func (e *CopilotExecutor) authorizeThroughFusion(ctx context.Context, auth *clip
 	}
 	prepared.fusionSession = session.Token
 	return nil
+}
+
+// copilotCurrentTurnOnly holds the models GitHub refused reasoning.context
+// "all_turns" for; gpt-5.3-codex accepts only "auto" and "current_turn".
+// Clients that ask for all_turns (and copilot/auto, which Copilot Fusion can
+// route to such a model) would otherwise fail on every request.
+var copilotCurrentTurnOnly sync.Map
+
+// dropAllTurnsContext removes reasoning.context "all_turns", leaving the
+// model's own default.
+func dropAllTurnsContext(doc *ojson.Doc) bool {
+	if doc.Get("reasoning.context").String() != "all_turns" {
+		return false
+	}
+	return doc.Delete("reasoning.context") == nil
+}
+
+// retryWithoutAllTurns handles GitHub refusing reasoning.context "all_turns"
+// for the selected model: it removes the field from the prepared request and
+// remembers the model, so later requests leave it out up front.
+func retryWithoutAllTurns(prepared *copilotPreparedRequest, err error) bool {
+	var status statusErr
+	if !errors.As(err, &status) || status.code != http.StatusBadRequest ||
+		!strings.Contains(ojson.GetBytesNoCopy([]byte(status.msg), "error.message").String(), "'all_turns'") {
+		return false
+	}
+	doc := ojson.NewDoc(prepared.body)
+	if !dropAllTurnsContext(doc) {
+		return false
+	}
+	copilotCurrentTurnOnly.Store(prepared.route.Info.ID, struct{}{})
+	prepared.body = doc.Bytes()
+	return true
 }
 
 func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter) (*http.Response, error) {
