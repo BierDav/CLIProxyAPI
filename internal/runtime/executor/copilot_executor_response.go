@@ -28,6 +28,9 @@ func (e *CopilotExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, 
 			resp, err = e.send(ctx, auth, opts, &prepared, reporter)
 		}
 	}
+	if err != nil && retryWithoutAllTurns(&prepared, err) {
+		resp, err = e.send(ctx, auth, opts, &prepared, reporter)
+	}
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -100,6 +103,9 @@ func (e *CopilotExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.
 		if err = e.authorizeThroughFusion(ctx, auth, req, opts, &prepared, err); err == nil {
 			resp, err = e.send(ctx, auth, opts, &prepared, reporter)
 		}
+	}
+	if err != nil && retryWithoutAllTurns(&prepared, err) {
+		resp, err = e.send(ctx, auth, opts, &prepared, reporter)
 	}
 	if err != nil {
 		return nil, err
