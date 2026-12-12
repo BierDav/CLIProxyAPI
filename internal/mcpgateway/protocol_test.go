@@ -15,82 +15,56 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
-// The endpoint serves only the stateless 2026-07-28 revision.
-func TestGatewayRejectsLegacyDownstreamClients(t *testing.T) {
+// The endpoint serves the stateless 2026-07-28 revision as well as earlier
+// Streamable HTTP revisions in stateless mode so clients like Codex can connect.
+func TestGatewaySupportsModernAndLegacyDownstreamClients(t *testing.T) {
 	alpha := startHTTPUpstream(t, "alpha")
 	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("alpha", alpha.http.URL)}})
 	url := startGateway(t, g).URL
 
-	for _, version := range []string{"2025-03-26", "2025-06-18", "2025-11-25"} {
-		client := mcp.NewClient(&mcp.Implementation{Name: "legacy", Version: "test"}, nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, errConnect := client.Connect(ctx, &mcp.StreamableClientTransport{
-			Endpoint: url, HTTPClient: &http.Client{Transport: bearerTransport{token: "key"}},
-		}, &mcp.ClientSessionOptions{ProtocolVersion: version})
-		cancel()
-		if errConnect == nil {
-			t.Fatalf("%s client connected to a 2026-07-28-only endpoint", version)
-		}
+	for _, version := range []string{"2025-03-26", "2025-06-18", "2025-11-25", ProtocolVersion} {
+		t.Run(version, func(t *testing.T) {
+			client := mcp.NewClient(&mcp.Implementation{Name: "client-" + version, Version: "test"}, nil)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			session, errConnect := client.Connect(ctx, &mcp.StreamableClientTransport{
+				Endpoint: url, HTTPClient: &http.Client{Transport: bearerTransport{token: "key"}},
+			}, &mcp.ClientSessionOptions{ProtocolVersion: version})
+			if errConnect != nil {
+				t.Fatalf("%s client failed to connect: %v", version, errConnect)
+			}
+			t.Cleanup(func() { _ = session.Close() })
+			if session.ID() != "" {
+				t.Fatalf("%s: gateway issued session id %q", version, session.ID())
+			}
+			tools, errList := session.ListTools(ctx, nil)
+			if errList != nil || len(tools.Tools) == 0 {
+				t.Fatalf("%s: ListTools = %v, %v", version, tools, errList)
+			}
+			if text, isErr := callText(t, session, "alpha__echo", map[string]any{"message": version}); isErr || text != "alpha:"+version {
+				t.Fatalf("%s: alpha__echo = %q (isError %v)", version, text, isErr)
+			}
+		})
 	}
 
-	// A current client works and never gets a protocol session.
-	session := connectClient(t, url, "key")
-	if session.ID() != "" {
-		t.Fatalf("gateway issued session id %q", session.ID())
+	// Raw initialize without MCP-Protocol-Version header (as sent by Codex / rmcp
+	// during Streamable HTTP handshake) succeeds without a session ID.
+	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codex","version":"1"}}}`
+	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(initialize))
+	req.Header.Set("Authorization", "Bearer key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, errDo := http.DefaultClient.Do(req)
+	if errDo != nil {
+		t.Fatal(errDo)
 	}
-	if text, isErr := callText(t, session, "alpha__echo", map[string]any{"message": "modern"}); isErr || text != "alpha:modern" {
-		t.Fatalf("alpha__echo = %q (isError %v)", text, isErr)
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := readAll(resp)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("raw initialize: status %d body %s", resp.StatusCode, body)
 	}
-
-	post := func(method string, headers map[string]string, body string) *http.Response {
-		t.Helper()
-		req, _ := http.NewRequest(method, url, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer key")
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		for key, value := range headers {
-			req.Header.Set(key, value)
-		}
-		resp, errDo := http.DefaultClient.Do(req)
-		if errDo != nil {
-			t.Fatal(errDo)
-		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
-		return resp
-	}
-	readBody := func(resp *http.Response) string {
-		raw, _ := readAll(resp)
-		return raw
-	}
-	current := map[string]string{"MCP-Protocol-Version": ProtocolVersion}
-	initialize := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`
-
-	for _, tc := range []struct {
-		name     string
-		method   string
-		headers  map[string]string
-		body     string
-		status   int
-		contains string
-	}{
-		{"standalone GET stream", http.MethodGet, current, "", http.StatusMethodNotAllowed, "only POST"},
-		{"session DELETE", http.MethodDelete, current, "", http.StatusMethodNotAllowed, "only POST"},
-		{"session header", http.MethodPost, map[string]string{"MCP-Protocol-Version": ProtocolVersion, "Mcp-Session-Id": "abc"}, initialize, http.StatusBadRequest, "sessions are not supported"},
-		{"resume header", http.MethodPost, map[string]string{"MCP-Protocol-Version": ProtocolVersion, "Last-Event-ID": "1"}, initialize, http.StatusBadRequest, "resumable"},
-		{"legacy version header", http.MethodPost, map[string]string{"MCP-Protocol-Version": "2025-06-18"}, initialize, http.StatusBadRequest, `"supported":["2026-07-28"]`},
-		{"missing version header", http.MethodPost, nil, initialize, http.StatusBadRequest, "-32022"},
-	} {
-		resp := post(tc.method, tc.headers, tc.body)
-		body := readBody(resp)
-		if resp.StatusCode != tc.status || !strings.Contains(body, tc.contains) {
-			t.Fatalf("%s: status %d body %s; want %d containing %q", tc.name, resp.StatusCode, body, tc.status, tc.contains)
-		}
-	}
-
-	// initialize under the current header is still a legacy call.
-	resp := post(http.MethodPost, map[string]string{"MCP-Protocol-Version": ProtocolVersion, "Mcp-Method": "initialize"}, initialize)
-	if body := readBody(resp); resp.StatusCode == http.StatusOK && !strings.Contains(body, `"error"`) {
-		t.Fatalf("initialize accepted: %d %s", resp.StatusCode, body)
+	if got := resp.Header.Get("Mcp-Session-Id"); got != "" {
+		t.Fatalf("raw initialize issued session id %q", got)
 	}
 }
 

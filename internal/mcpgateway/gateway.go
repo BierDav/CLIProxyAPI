@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -208,9 +207,10 @@ func (g *Gateway) Enabled() bool {
 
 type principalKey struct{}
 
-// ProtocolVersion is the only MCP revision /mcp serves: the stateless
-// 2026-07-28 revision, without initialize, protocol sessions, the standalone
-// GET stream or resumable streams.
+// ProtocolVersion is the preferred stateless MCP revision served by /mcp.
+// Earlier Streamable HTTP revisions (2025-11-25, 2025-06-18, 2025-03-26) are
+// also accepted in stateless mode so clients that have not adopted 2026-07-28
+// yet (such as Codex) can connect.
 const ProtocolVersion = "2026-07-28"
 
 // ServeHTTP serves the MCP endpoint for an authenticated principal. An empty
@@ -225,56 +225,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Pr
 		http.Error(w, "missing or invalid API key", http.StatusUnauthorized)
 		return
 	}
-	if !rejectLegacyRequest(w, r) {
-		return
-	}
 	// Ask reverse proxies not to buffer the request-scoped SSE stream.
 	w.Header().Set("X-Accel-Buffering", "no")
 	g.handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
-}
-
-// rejectLegacyRequest answers requests from earlier revisions with a clear
-// error and reports whether r may proceed. The SDK enforces the rest of the
-// revision (per-request _meta, header and body agreement, no initialize).
-func rejectLegacyRequest(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method != http.MethodPost {
-		// No standalone GET stream and no session DELETE in 2026-07-28.
-		w.Header().Set("Allow", http.MethodPost)
-		writeJSONRPCError(w, http.StatusMethodNotAllowed, jsonrpc.CodeInvalidRequest, "this MCP endpoint supports only POST (protocol revision "+ProtocolVersion+")", nil)
-		return false
-	}
-	if r.Header.Get("Mcp-Session-Id") != "" {
-		writeJSONRPCError(w, http.StatusBadRequest, jsonrpc.CodeInvalidRequest, "MCP protocol sessions are not supported; this endpoint serves only the stateless revision "+ProtocolVersion, nil)
-		return false
-	}
-	if r.Header.Get("Last-Event-ID") != "" {
-		writeJSONRPCError(w, http.StatusBadRequest, jsonrpc.CodeInvalidRequest, "resumable streams are not supported in protocol revision "+ProtocolVersion, nil)
-		return false
-	}
-	if requested := r.Header.Get("MCP-Protocol-Version"); requested != ProtocolVersion {
-		writeJSONRPCError(w, http.StatusBadRequest, mcp.CodeUnsupportedProtocolVersion,
-			fmt.Sprintf("unsupported protocol version %q: this endpoint serves only %s", requested, ProtocolVersion),
-			mcp.UnsupportedProtocolVersionData{Supported: []string{ProtocolVersion}, Requested: requested})
-		return false
-	}
-	return true
-}
-
-// writeJSONRPCError writes an error response without an id, as the transport
-// allows for errors raised before the request is parsed.
-func writeJSONRPCError(w http.ResponseWriter, status int, code int64, message string, data any) {
-	body := map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": code, "message": message}}
-	if data != nil {
-		body["error"].(map[string]any)["data"] = data
-	}
-	raw, errMarshal := json.Marshal(body)
-	if errMarshal != nil {
-		http.Error(w, message, status)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(raw)
 }
 
 // serverFor builds the per-request server. Stateless mode gives every request
@@ -285,8 +238,6 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	gen := g.current()
 	server := mcp.NewServer(&mcp.Implementation{Name: "cliproxy-mcp-gateway", Version: "1"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
-		// The SDK then rejects every legacy call, initialize included.
-		SupportedProtocolVersions: []string{ProtocolVersion},
 	})
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {

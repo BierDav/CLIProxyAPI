@@ -24,29 +24,15 @@ This is a fork patch (`mcp-gateway` in `.fork-kit.toml`). The code lives in
   with the public `Host` would fail it. Validate the public `Host` and `Origin`
   at the ingress.
 
-### Protocol: 2026-07-28 only
+### Protocol: stateless Streamable HTTP
 
-`/mcp` serves only the stateless MCP revision **2026-07-28**: every request is
-its own POST and carries its protocol version, client info and capabilities in
-`_meta.io.modelcontextprotocol/*`, mirrored in the `MCP-Protocol-Version` and
-`Mcp-Method` headers; `server/discover` replaces the `initialize` handshake.
-There are no protocol sessions, no standalone GET stream and no resumable
-streams, so any replica can serve any request without session affinity, and
-the gateway keeps no per-client state.
-
-Clients of earlier revisions get a clear error and no fallback:
-
-| Request | Answer |
-| --- | --- |
-| `GET` or `DELETE` (standalone stream, session teardown) | `405`, `Allow: POST` |
-| `Mcp-Session-Id` header | `400`, "MCP protocol sessions are not supported" |
-| `Last-Event-ID` header | `400`, "resumable streams are not supported" |
-| Missing or other `MCP-Protocol-Version` | `400` with `UnsupportedProtocolVersionError` (`-32022`, `supported: ["2026-07-28"]`) |
-| `initialize` or any call without the per-request `_meta` | JSON-RPC `UnsupportedProtocolVersionError` from the SDK |
-
-The specification says a 2026-07-28-only server SHOULD *ignore* `Mcp-Session-Id`
-and `Last-Event-ID`; the gateway rejects them instead, by design, so that a
-legacy client fails loudly instead of half-working.
+`/mcp` runs the Streamable HTTP transport in **stateless** mode, so any replica
+can serve any request without session affinity and the gateway keeps no
+per-client state. It accepts both the stateless MCP revision **2026-07-28**
+(`server/discover` and per-request `_meta.io.modelcontextprotocol/*`) and
+earlier Streamable HTTP revisions (**2025-11-25**, **2025-06-18**,
+**2025-03-26**) via stateless `initialize` handshakes so clients that have not
+adopted 2026-07-28 yet (such as Codex) can connect.
 
 Responses to POST are SSE streams scoped to the request, with an SSE comment
 every 30 seconds so a slow tool call is not cut off by an ingress idle timeout,
