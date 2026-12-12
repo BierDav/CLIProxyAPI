@@ -175,6 +175,9 @@ func toolNames(t *testing.T, session *mcp.ClientSession) []string {
 	if errList != nil {
 		t.Fatalf("tools/list: %v", errList)
 	}
+	if result.CacheScope != "private" {
+		t.Fatalf("tools/list cacheScope = %q, want %q", result.CacheScope, "private")
+	}
 	names := make([]string, 0, len(result.Tools))
 	for _, tool := range result.Tools {
 		names = append(names, tool.Name)
