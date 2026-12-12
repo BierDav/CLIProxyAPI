@@ -321,7 +321,10 @@ func listTools(ctx context.Context, gen *generation, principal Principal) *mcp.L
 		}()
 	}
 	wg.Wait()
-	result := &mcp.ListToolsResult{Tools: []*mcp.Tool{}}
+	// The middleware bypasses the SDK's list handler, which would otherwise
+	// fill cacheScope; clients reject an empty one. The list depends on the
+	// caller's key, so it must not be shared.
+	result := &mcp.ListToolsResult{Tools: []*mcp.Tool{}, Cacheable: mcp.Cacheable{CacheScope: "private"}}
 	for _, tools := range lists {
 		for _, t := range tools {
 			result.Tools = append(result.Tools, t.tool)
