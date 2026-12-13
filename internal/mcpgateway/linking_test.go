@@ -100,7 +100,7 @@ func TestGoogleLinkFlow(t *testing.T) {
 	state := q.Get("state")
 
 	rec, _ = do(t, h, http.MethodGet, CallbackPath+"?state="+state+"&code=the-code", nil)
-	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "linked=google") {
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/management.html#/mcp-gateway?linked=google" {
 		t.Fatalf("callback: %d %s", rec.Code, rec.Body)
 	}
 	if gotForm.Get("code") != "the-code" || gotForm.Get("code_verifier") == "" || gotForm.Get("client_secret") != "csecret" {

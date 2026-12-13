@@ -316,7 +316,10 @@ func (m *Manager) resolveOAuthModelAliasWithResult(auth *Auth, requestedModel st
 	if result, matched := resolveUpstreamModelFromAliases(OAuthModelAliasesFromAttributes(authAttributes(auth)), requestedModel); matched {
 		return result
 	}
-	return resolveUpstreamModelFromAliasTable(m, auth, requestedModel, channel)
+	if result := resolveUpstreamModelFromAliasTable(m, auth, requestedModel, channel); result.UpstreamModel != "" {
+		return result
+	}
+	return m.resolveChannelPrefixedModel(auth, requestedModel)
 }
 
 // lookupExactOAuthModelAlias reads the configured entry without suffix fallback or inheritance.

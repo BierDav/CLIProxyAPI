@@ -62,6 +62,35 @@ paths = [
 tests = ["go test ./internal/runtime/executor/..."]
 
 [[patch]]
+id = "channel-model-prefix"
+summary = "Serve every OAuth account of codex, claude and antigravity under a shared channel prefix (codex/, claude/, agy/); an account prefix replaces it instead of stacking, and the credential listing returns the prefix for the panel"
+paths = [
+  "sdk/cliproxy/auth/channel_model_prefix*.go",
+  "sdk/cliproxy/auth/oauth_model_alias.go",
+  "sdk/cliproxy/channel_model_prefix*.go",
+  "sdk/cliproxy/antigravity_models.go",
+  "sdk/cliproxy/service_executors.go",
+  "sdk/cliproxy/service_models.go",
+  "internal/config/channel_model_prefix*.go",
+  "internal/config/parse.go",
+  "internal/watcher/config_reload.go",
+  "internal/api/handlers/management/auth_files.go",
+  "docs/channel-model-prefix.md",
+]
+tests = ["go test ./internal/config/ ./sdk/cliproxy/ ./sdk/cliproxy/auth/ -run 'ChannelModelPrefix|ApplyAuthModelPrefixes|TrimChannel'"]
+
+[[patch]]
+id = "management-panel"
+summary = "Download the management panel from the fork BierDav/Cli-Proxy-API-Management-Center (also when the configuration names upstream's panel)"
+paths = [
+  "internal/config/config_defaults.go",
+  "internal/config/parse.go",
+  "internal/managementasset/updater.go",
+  "config.example.yaml",
+]
+tests = ["go test ./internal/config/ -run UpstreamPanel"]
+
+[[patch]]
 id = "mcp-gateway"
 summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers behind client API keys, with built-in connectors and a page to link their accounts"
 paths = [
