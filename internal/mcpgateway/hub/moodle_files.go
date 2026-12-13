@@ -213,8 +213,8 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 	return out, nil
 }
 
-// moodleAssignConfig is what moodle_submit_files needs to know about an
-// assignment before it writes.
+// moodleAssignConfig is what the submit tools need to know about an
+// assignment before they write.
 type moodleAssignConfig struct {
 	drafts   bool  // submissions start as drafts
 	team     bool  // group submission
