@@ -164,7 +164,8 @@ navigation (`/management.html#/mcp-gateway`), from the fork's panel
 (BierDav/Cli-Proxy-API-Management-Center, which this fork downloads by default).
 It uses the panel's login and calls the linking API under
 `/v8/management/mcp-gateway` (management key required). The old standalone
-page `/mcp-gateway.html` redirects there.
+page `/mcp-gateway.html` redirects there. Both need the panel to be served
+(not with `disable-control-panel` or Home) and to be the fork's panel.
 
 | Path | Method | Purpose |
 | --- | --- | --- |

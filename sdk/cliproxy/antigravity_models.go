@@ -1055,6 +1055,12 @@ func resolveAntigravityUpstreamModelID(modelID string, prefix string, channelPre
 		if upstream, ok := aliasMap[unprefixed]; ok && upstream != "" {
 			return upstream
 		}
+		// Fork patch "channel-model-prefix": "<account>/<rest>" stands for "agy/<rest>".
+		if channelPrefix != "" && unprefixed != modelID {
+			if upstream, ok := aliasMap[strings.ToLower(channelPrefix)+"/"+unprefixed]; ok && upstream != "" {
+				return upstream
+			}
+		}
 	}
 	// Fork patch "channel-model-prefix": "agy/<model>" names the same model.
 	if rest, ok := coreauth.TrimChannelModelPrefix(unprefixed, strings.ToLower(channelPrefix)); ok {
