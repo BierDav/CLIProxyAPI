@@ -108,7 +108,7 @@ func (h *hub) moodleCall(ctx context.Context, function string, params url.Values
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	var raw json.RawMessage
-	if err := h.doJSON(req, &raw); err != nil {
+	if err := h.doJSONWith(h.moodleClient, req, &raw); err != nil {
 		return fmt.Errorf("%s: %w", function, err)
 	}
 	var exc struct {
@@ -363,16 +363,32 @@ func (s *moodleStatus) summary() MoodleSubmission {
 	return out
 }
 
-func (h *hub) moodleStatus(ctx context.Context, assignID int) (*moodleStatus, error) {
+// pluginSubmission is the submission that holds the plugin data (files,
+// online text): the team's for a group assignment, which Moodle saves to.
+func (s *moodleStatus) pluginSubmission(team bool) *moodleStatusSubmission {
+	if team && s.LastAttempt != nil && s.LastAttempt.TeamSubmission != nil {
+		return s.LastAttempt.TeamSubmission
+	}
+	return s.current()
+}
+
+// moodleStatus reads the submission status. raw returns editor text as
+// stored, with @@PLUGINFILE@@ references and no filters applied.
+func (h *hub) moodleStatus(ctx context.Context, assignID int, raw bool) (*moodleStatus, error) {
 	var resp moodleStatus
-	if err := h.moodleCall(ctx, "mod_assign_get_submission_status", url.Values{"assignid": {strconv.Itoa(assignID)}}, &resp); err != nil {
+	params := url.Values{"assignid": {strconv.Itoa(assignID)}}
+	if raw {
+		params.Set("moodlewssettingraw", "1")
+		params.Set("moodlewssettingfileurl", "0")
+	}
+	if err := h.moodleCall(ctx, "mod_assign_get_submission_status", params, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
 }
 
 func (h *hub) moodleSubmission(ctx context.Context, assignID int) (MoodleSubmission, error) {
-	status, err := h.moodleStatus(ctx, assignID)
+	status, err := h.moodleStatus(ctx, assignID, false)
 	if err != nil {
 		return MoodleSubmission{}, err
 	}
