@@ -347,6 +347,11 @@ func TestMoodleSubmitFilesPreflight(t *testing.T) {
 			in:    MoodleSubmitFilesInput{AssignmentID: 11, Files: []MoodleFileInput{{Name: "big.pdf", ContentText: "four"}}},
 			want:  "larger than the assignment's limit",
 		},
+		"kept file too large": {
+			setup: func(f *fakeMoodleFiles) { f.maxBytes = 5 },
+			in:    MoodleSubmitFilesInput{AssignmentID: 11, Files: []MoodleFileInput{{Name: "new.pdf", ContentText: "n"}}, KeepExisting: true, Finalize: true},
+			want:  `"old.pdf" is larger than the assignment's limit`,
+		},
 		"no file submissions": {
 			setup: func(f *fakeMoodleFiles) { f.files = false },
 			in:    MoodleSubmitFilesInput{AssignmentID: 11, Files: []MoodleFileInput{{Name: "a.pdf", ContentText: "a"}}},
