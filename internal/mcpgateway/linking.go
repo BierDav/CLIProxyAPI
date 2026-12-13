@@ -26,7 +26,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// The gateway page (/mcp-gateway.html) links accounts through these
+// The gateway page in the management panel (PanelPath) links accounts through these
 // management endpoints. Linking writes the account into the mcp-gateway
 // section of the configuration, which every replica then applies through the
 // normal reload.
@@ -38,7 +38,9 @@ const (
 	// CallbackPath receives OAuth and SSO redirects. It needs no management
 	// key; a pending link's sealed state authenticates it.
 	CallbackPath = "/mcp-gateway/callback"
-	// PagePath serves the gateway page.
+	// PanelPath is the gateway page in the management panel.
+	PanelPath = "/management.html#/mcp-gateway"
+	// PagePath was the standalone gateway page; it now redirects to PanelPath.
 	PagePath = "/mcp-gateway.html"
 
 	pendingLinkTTL = 15 * time.Minute
@@ -1044,7 +1046,7 @@ func (l *Linker) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.WithFields(log.Fields{"component": "mcp-gateway", "connector": p.Kind}).Info("mcp gateway: account linked")
-	http.Redirect(w, r, PagePath+"?linked="+url.QueryEscape(p.Kind), http.StatusFound)
+	http.Redirect(w, r, PanelPath+"?linked="+url.QueryEscape(p.Kind), http.StatusFound)
 }
 
 func writeCallbackPage(w http.ResponseWriter, status int, message string) {
@@ -1053,7 +1055,7 @@ func writeCallbackPage(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	escaped := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(message)
-	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>MCP gateway</title><body style="font-family:system-ui;max-width:40rem;margin:3rem auto;padding:0 1rem"><h1>MCP gateway</h1><p>%s</p><p><a href="%s">Back to the gateway page</a></p>`, escaped, PagePath)
+	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>MCP gateway</title><body style="font-family:system-ui;max-width:40rem;margin:3rem auto;padding:0 1rem"><h1>MCP gateway</h1><p>%s</p><p><a href="%s">Back to the gateway page</a></p>`, escaped, PanelPath)
 }
 
 // --- HTTP ---

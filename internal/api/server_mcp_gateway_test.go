@@ -323,8 +323,8 @@ func TestMCPGatewayPageAndLinkingRoutes(t *testing.T) {
 	}
 
 	page := serve(http.MethodGet, "/mcp-gateway.html", "", "")
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "MCP Gateway") {
-		t.Fatalf("page = %d", page.Code)
+	if page.Code != http.StatusFound || page.Header().Get("Location") != "/management.html#/mcp-gateway" {
+		t.Fatalf("page = %d, Location %q", page.Code, page.Header().Get("Location"))
 	}
 	if got := serve(http.MethodGet, "/v8/management/mcp-gateway/connectors", "", "").Code; got != http.StatusUnauthorized {
 		t.Fatalf("connectors without management key = %d, want 401", got)
