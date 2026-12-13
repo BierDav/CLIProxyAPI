@@ -237,7 +237,12 @@ func nowString(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 // publicBase is the external origin for redirect URIs: the configured
 // public-url, else the origin of the request (honoring X-Forwarded-*).
 func publicBase(cfg config.MCPGatewayConfig, r *http.Request) string {
-	if base := strings.TrimRight(strings.TrimSpace(cfg.Connectors.PublicURL), "/"); base != "" {
+	return requestBase(cfg.Connectors.PublicURL, r)
+}
+
+// requestBase is publicURL when set, else the origin of the request.
+func requestBase(publicURL string, r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(publicURL), "/"); base != "" {
 		return base
 	}
 	scheme := "http"

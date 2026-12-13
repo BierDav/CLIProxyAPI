@@ -143,6 +143,39 @@ passed through unchanged.
   result can be dropped).
 - Prompts, resources and resource subscriptions are not offered downstream.
 
+### File uploads (`gateway__upload_file`)
+
+Tools that take a file take its content as base64 inside the tool call (for
+example `matrix__send_file_bytes`'s `body_base64` or
+`hub__moodle_submit_files`'s `content_base64`). A model cannot write out a
+real file that way: 545 KB of PDF is about 727 KB of base64, roughly 180 000
+tokens. And `/mcp` takes at most 4 MiB per request (the Go MCP SDK's limit).
+The gateway therefore offers its own tool, `gateway__upload_file`, listed for
+every key that may use at least one upstream:
+
+1. `gateway__upload_file` (optional `name`) returns a one-time `upload_url`,
+   `<public-url>/mcp/uploads/<token>` (the request's origin when `public-url`
+   is unset), and the command to use it.
+2. The agent sends the file from its shell:
+   `curl --fail -sS --upload-file <path> '<upload_url>'` (PUT, or POST with
+   the raw file as the body). No API key is needed: the 256-bit token is the
+   credential, works once and expires after an hour. The answer is
+   `201 {"ref": "cliproxy-upload:…", "size", "sha256", "expires_at"}`.
+3. The agent passes the ref wherever a tool expects base64 file content, at any
+   depth of the arguments (`{"body_base64": "cliproxy-upload:…"}`,
+   `{"files": [{"name": "a.pdf", "content_base64": "cliproxy-upload:…"}]}`).
+   Before the call goes to the upstream, the gateway puts in the file's base64
+   for every argument string that equals a ref. Text that only mentions a ref is
+   left alone. An unknown or expired ref fails the call with a tool error. A ref
+   works in any number of calls for an hour.
+
+Limits: 32 MiB per file and 128 MiB for all live uploads together, and at most
+256 upload URLs not used yet. The upstream's own limits still apply; for
+example, matrix-mcp accepts attachments up to 10 MiB. Uploads live in the active
+replica's memory, so a failover loses them and the agent uploads again.
+Request logging skips `/mcp/uploads/`, so file content and upload tokens
+never reach the request log. The `/mcp` calls carry only the ref.
+
 ## Connectors and the gateway page
 
 Besides hand-configured `upstreams`, the gateway has built-in connectors. Each
@@ -600,7 +633,9 @@ draft area.
 
 - Input: `{assignment_id, files, keep_existing?, finalize?}`. `files` holds 1-20
   entries `{name, content_base64}` or `{name, content_text}` (UTF-8 text files),
-  at most 32 MiB together. `name` is a plain file name (no folders, none of
+  at most 32 MiB together. For anything but small files, `content_base64` should
+  be a ref from `gateway__upload_file` (see [File uploads](#file-uploads-gateway__upload_file));
+  inline base64 is limited by the 4 MiB request size. `name` is a plain file name (no folders, none of
   `/ \ : * ? " < > |`); names must be unique.
 - Before writing, the tool reads the assignment's settings
   (`mod_assign_get_assignments` for all courses) and fails without changing
