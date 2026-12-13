@@ -75,8 +75,10 @@ const (
 type hub struct {
 	accounts Accounts
 	client   *http.Client
-	now      func() time.Time
-	timeout  time.Duration
+	// moodleClient is client without redirects to other sites.
+	moodleClient *http.Client
+	now          func() time.Time
+	timeout      time.Duration
 
 	tokenURL  string
 	gmailURL  string
@@ -110,6 +112,7 @@ func newHub(accounts Accounts, opts Options) *hub {
 	if h.client == nil {
 		h.client = &http.Client{}
 	}
+	h.moodleClient = sameSiteClient(h.client)
 	if h.now == nil {
 		h.now = time.Now
 	}
@@ -138,6 +141,7 @@ func (h *hub) register(server *mcp.Server) {
 	h.registerContacts(server)
 	h.registerMoodle(server)
 	h.registerMoodleSubmit(server)
+	h.registerMoodleFiles(server)
 }
 
 // textResult is the short human-readable summary sent next to the structured

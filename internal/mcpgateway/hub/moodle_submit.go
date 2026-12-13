@@ -68,10 +68,7 @@ func (h *hub) moodleSubmit(ctx context.Context, in MoodleSubmitInput) (MoodleSub
 	id := strconv.Itoa(in.AssignmentID)
 	// mod_assign_save_submission returns a list of warnings; an empty list
 	// means the text was saved.
-	var warnings []struct {
-		Item    string `json:"item"`
-		Message string `json:"message"`
-	}
+	var warnings []moodleWarning
 	save := url.Values{
 		"assignmentid":                          {id},
 		"plugindata[onlinetext_editor][text]":   {in.Text},
@@ -86,13 +83,8 @@ func (h *hub) moodleSubmit(ctx context.Context, in MoodleSubmitInput) (MoodleSub
 	}
 	out := MoodleSubmitOutput{AssignmentID: in.AssignmentID}
 	if in.Finalize {
-		warnings = nil
-		finalize := url.Values{"assignmentid": {id}, "acceptsubmissionstatement": {"1"}}
-		if err := h.moodleCall(ctx, "mod_assign_submit_for_grading", finalize, &warnings); err != nil {
+		if err := h.moodleFinalize(ctx, in.AssignmentID); err != nil {
 			return out, err
-		}
-		if len(warnings) > 0 {
-			return out, fmt.Errorf("the draft was saved, but moodle did not submit it for grading: %s", cleanText(warnings[0].Message, 300))
 		}
 		out.Finalized = true
 	}
@@ -102,4 +94,24 @@ func (h *hub) moodleSubmit(ctx context.Context, in MoodleSubmitInput) (MoodleSub
 	}
 	out.Submission = status
 	return out, nil
+}
+
+// moodleWarning is one entry of a Moodle warnings list.
+type moodleWarning struct {
+	Item    string `json:"item"`
+	Message string `json:"message"`
+}
+
+// moodleFinalize submits the saved draft for grading, accepting the
+// submission statement.
+func (h *hub) moodleFinalize(ctx context.Context, assignID int) error {
+	var warnings []moodleWarning
+	params := url.Values{"assignmentid": {strconv.Itoa(assignID)}, "acceptsubmissionstatement": {"1"}}
+	if err := h.moodleCall(ctx, "mod_assign_submit_for_grading", params, &warnings); err != nil {
+		return err
+	}
+	if len(warnings) > 0 {
+		return fmt.Errorf("the draft was saved, but moodle did not submit it for grading: %s", cleanText(warnings[0].Message, 300))
+	}
+	return nil
 }

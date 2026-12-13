@@ -66,7 +66,12 @@ func apiErrorMessage(body []byte) string {
 // doJSON sends req, checks for a 2xx status and decodes the JSON body into out
 // (if out is non-nil). Errors never include request headers or bodies.
 func (h *hub) doJSON(req *http.Request, out any) error {
-	resp, err := h.client.Do(req)
+	return h.doJSONWith(h.client, req, out)
+}
+
+// doJSONWith is doJSON with another client.
+func (h *hub) doJSONWith(client *http.Client, req *http.Request, out any) error {
+	resp, err := client.Do(req)
 	if err != nil {
 		return cleanURLError(err)
 	}
@@ -95,6 +100,28 @@ func (h *hub) doJSON(req *http.Request, out any) error {
 		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil
+}
+
+// sameSiteClient returns a copy of client that refuses redirects to another
+// host or from https to http. Go resends a POST body on 307 and 308
+// redirects, and Moodle requests carry the token in the body.
+func sameSiteClient(client *http.Client) *http.Client {
+	c := *client
+	next := c.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		first := via[0].URL
+		if req.URL.Host != first.Host || (first.Scheme == "https" && req.URL.Scheme != "https") {
+			return fmt.Errorf("refused redirect to another site (%s)", req.URL.Host)
+		}
+		if next != nil {
+			return next(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
 }
 
 // newJSONRequest builds a request with a JSON body (nil for none).
