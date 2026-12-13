@@ -584,6 +584,35 @@ account (`mod_assign_save_submission`), replacing the current online text.
   read back afterwards (same shape as in `moodle_assignments`).
 - A Moodle warning (for example "submissions are closed") is a tool error.
   The tool is annotated destructive, so clients ask before calling it.
+- Submitted files are kept.
+
+### moodle_submit_files
+
+Uploads files as the file submission of an assignment of the linked Moodle
+account. The files go to a new draft area of the user
+(`webservice/upload.php`, which needs file upload enabled in the mobile web
+service), then `mod_assign_save_submission` points the submission at that
+draft area.
+
+- Input: `{assignment_id, files, keep_existing?, finalize?}`. `files` holds 1-20
+  entries `{name, content_base64}` or `{name, content_text}` (UTF-8 text files),
+  at most 32 MiB together. `name` is a plain file name (no folders, none of
+  `/ \ : * ? " < > |`); names must be unique.
+- By default the files replace all files of the submission. With
+  `keep_existing: true` the current files are downloaded
+  (`webservice/pluginfile.php`, token in the POST body, only from the linked
+  site) and uploaded again next to the new ones; a new file with the same name
+  replaces the old one. Kept files count toward the 32 MiB.
+- The online text plugin saves whatever the request holds, so the tool sends
+  the current online text back (embedded file links restored to
+  `@@PLUGINFILE@@`, as the Moodle app does). Moodle returns that text after
+  its filters ran, so a filter that rewrites text can change it slightly.
+- `finalize` works as in `moodle_submit_text`.
+- Output: `{assignment_id, finalized, files, submission}`; `files` lists every
+  file of the submission after saving (`{name, path?, size}`).
+- Moodle drops files that break the assignment's limits (file count, size,
+  accepted types) without a warning; the tool reads the submission back and
+  fails if a new file is missing, or if the assignment takes no files.
 
 ### Limits and follow-ups
 

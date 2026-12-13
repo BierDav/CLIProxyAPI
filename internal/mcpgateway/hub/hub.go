@@ -138,6 +138,7 @@ func (h *hub) register(server *mcp.Server) {
 	h.registerContacts(server)
 	h.registerMoodle(server)
 	h.registerMoodleSubmit(server)
+	h.registerMoodleFiles(server)
 }
 
 // textResult is the short human-readable summary sent next to the structured

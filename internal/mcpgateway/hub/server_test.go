@@ -46,7 +46,7 @@ func TestServerTools(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	want := []string{"contacts_create", "contacts_get", "contacts_list", "contacts_update", "mail_changes", "moodle_assignments", "moodle_submit_text"}
+	want := []string{"contacts_create", "contacts_get", "contacts_list", "contacts_update", "mail_changes", "moodle_assignments", "moodle_submit_files", "moodle_submit_text"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools = %v", names)
 	}
