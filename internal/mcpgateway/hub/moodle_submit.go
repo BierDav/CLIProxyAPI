@@ -35,6 +35,7 @@ func (h *hub) registerMoodleSubmit(server *mcp.Server) {
 		Name: "moodle_submit_text",
 		Description: "Save an online text submission for a Moodle assignment of the linked account, replacing its current online text. " +
 			"By default it stays a draft; finalize submits it for grading, which usually cannot be undone. " +
+			"Assignments without drafts need finalize, because saving submits them. " +
 			"Only do this when the user asked for this exact submission.",
 		InputSchema: inputSchema[MoodleSubmitInput](nil),
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
@@ -65,6 +66,14 @@ func (h *hub) moodleSubmit(ctx context.Context, in MoodleSubmitInput) (MoodleSub
 	if len(in.Text) > maxSubmissionText {
 		return MoodleSubmitOutput{}, fmt.Errorf("text is longer than %d bytes", maxSubmissionText)
 	}
+	// Without drafts, saving submits for grading, so a draft is impossible.
+	cfg, err := h.moodleAssignConfig(ctx, in.AssignmentID)
+	if err != nil {
+		return MoodleSubmitOutput{}, err
+	}
+	if !cfg.drafts && !in.Finalize {
+		return MoodleSubmitOutput{}, errors.New("this assignment has no drafts: saving submits it for grading; call again with finalize: true if the user wants that")
+	}
 	id := strconv.Itoa(in.AssignmentID)
 	// mod_assign_save_submission returns a list of warnings; an empty list
 	// means the text was saved.
@@ -82,12 +91,13 @@ func (h *hub) moodleSubmit(ctx context.Context, in MoodleSubmitInput) (MoodleSub
 		return MoodleSubmitOutput{}, fmt.Errorf("moodle did not save the submission: %s", cleanText(warnings[0].Message, 300))
 	}
 	out := MoodleSubmitOutput{AssignmentID: in.AssignmentID}
-	if in.Finalize {
+	// Without drafts the save already submitted it for grading.
+	if in.Finalize && cfg.drafts {
 		if err := h.moodleFinalize(ctx, in.AssignmentID); err != nil {
 			return out, err
 		}
-		out.Finalized = true
 	}
+	out.Finalized = in.Finalize
 	status, err := h.moodleSubmission(ctx, in.AssignmentID)
 	if err != nil {
 		return out, fmt.Errorf("the submission was saved, but reading its status failed: %w", err)
