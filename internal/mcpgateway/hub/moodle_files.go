@@ -74,6 +74,7 @@ func (h *hub) registerMoodleFiles(server *mcp.Server) {
 		Description: "Upload files as the file submission of a Moodle assignment of the linked account. " +
 			"By default the files replace the submitted files; keep_existing adds them instead. The online text of the submission is kept. " +
 			"By default it stays a draft; finalize submits it for grading, which usually cannot be undone. " +
+			"Assignments without drafts need finalize, because saving submits them. " +
 			"Only do this when the user asked for this exact submission.",
 		InputSchema: inputSchema[MoodleSubmitFilesInput](nil),
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
@@ -108,11 +109,31 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 	}
 	site := strings.TrimRight(acc.URL, "/")
 
-	before, err := h.moodleStatus(ctx, in.AssignmentID)
+	// Check the assignment's settings before writing anything: Moodle drops
+	// files over its limits without a warning, after the old files are gone.
+	cfg, err := h.moodleAssignConfig(ctx, in.AssignmentID)
 	if err != nil {
 		return MoodleSubmitFilesOutput{}, err
 	}
-	current := before.current()
+	if !cfg.files {
+		return MoodleSubmitFilesOutput{}, errors.New("this assignment does not accept file submissions")
+	}
+	if !cfg.drafts && !in.Finalize {
+		return MoodleSubmitFilesOutput{}, errors.New("this assignment has no drafts: saving submits it for grading; call again with finalize: true if the user wants that")
+	}
+	for _, u := range uploads {
+		if cfg.maxBytes > 0 && int64(len(u.data)) > cfg.maxBytes {
+			return MoodleSubmitFilesOutput{}, fmt.Errorf("%q is larger than the assignment's limit of %d bytes per file", u.name, cfg.maxBytes)
+		}
+	}
+
+	// The raw read returns the online text as stored, with @@PLUGINFILE@@
+	// references, so it can be saved back unchanged.
+	before, err := h.moodleStatus(ctx, in.AssignmentID, true)
+	if err != nil {
+		return MoodleSubmitFilesOutput{}, err
+	}
+	current := before.pluginSubmission(cfg.team)
 
 	if in.KeepExisting && current != nil {
 		replaced := make(map[string]bool, len(uploads))
@@ -130,6 +151,9 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 			total += len(data)
 			uploads = append(uploads, moodleUpload{name: f.FileName, path: f.FilePath, data: data})
 		}
+	}
+	if cfg.maxFiles > 0 && len(uploads) > cfg.maxFiles {
+		return MoodleSubmitFilesOutput{}, fmt.Errorf("the submission would have %d files, but the assignment allows %d", len(uploads), cfg.maxFiles)
 	}
 
 	itemID, err := h.moodleUploadDraft(ctx, site, uploads)
@@ -157,41 +181,93 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 	}
 
 	out := MoodleSubmitFilesOutput{AssignmentID: in.AssignmentID, Files: []MoodleSubmittedFile{}}
-	after, err := h.moodleStatus(ctx, in.AssignmentID)
+	after, err := h.moodleStatus(ctx, in.AssignmentID, false)
 	if err != nil {
 		return out, fmt.Errorf("the submission was saved, but reading its status failed: %w", err)
 	}
 	saved := map[string]bool{}
-	if sub := after.current(); sub != nil {
-		if !hasPlugin(sub, "file") {
-			return out, errors.New("this assignment does not accept file submissions")
-		}
+	if sub := after.pluginSubmission(cfg.team); sub != nil {
 		for _, f := range pluginFiles(sub, "file", moodleFileArea) {
 			out.Files = append(out.Files, MoodleSubmittedFile{Name: cleanText(f.FileName, 255), Path: strings.TrimPrefix(f.FilePath, "/"), Size: f.FileSize})
-			if f.FilePath == "/" {
-				saved[f.FileName] = true
-			}
+			saved[f.FilePath+f.FileName] = true
 		}
 	}
-	for _, f := range in.Files {
-		if !saved[f.Name] {
-			// Moodle drops files that break the assignment's limits (count,
-			// size or accepted types) without a warning.
-			return out, fmt.Errorf("the submission was saved, but moodle did not keep %q; check the assignment's file count, size and type limits", f.Name)
+	// Moodle also drops files of types the assignment does not accept, without
+	// a warning. Check every file, new and kept, before finalizing.
+	for _, u := range uploads {
+		if !saved[u.path+u.name] {
+			return out, fmt.Errorf("the submission was saved, but moodle did not keep %q; check the assignment's accepted file types", cleanText(u.name, 200))
 		}
 	}
 
-	if in.Finalize {
+	// Without drafts the save already submitted it for grading.
+	if in.Finalize && cfg.drafts {
 		if err := h.moodleFinalize(ctx, in.AssignmentID); err != nil {
 			return out, err
 		}
-		out.Finalized = true
-		if after, err = h.moodleStatus(ctx, in.AssignmentID); err != nil {
+		if after, err = h.moodleStatus(ctx, in.AssignmentID, false); err != nil {
 			return out, fmt.Errorf("the submission was submitted, but reading its status failed: %w", err)
 		}
 	}
+	out.Finalized = in.Finalize
 	out.Submission = after.summary()
 	return out, nil
+}
+
+// moodleAssignConfig is what moodle_submit_files needs to know about an
+// assignment before it writes.
+type moodleAssignConfig struct {
+	drafts   bool  // submissions start as drafts
+	team     bool  // group submission
+	files    bool  // the file submission plugin is enabled
+	maxFiles int   // 0: unknown
+	maxBytes int64 // per file; 0: unknown
+}
+
+// moodleAssignConfig reads the assignment's settings. mod_assign_get_assignments
+// without course ids covers every course of the user.
+func (h *hub) moodleAssignConfig(ctx context.Context, assignID int) (moodleAssignConfig, error) {
+	var resp struct {
+		Courses []struct {
+			Assignments []struct {
+				ID               int `json:"id"`
+				SubmissionDrafts int `json:"submissiondrafts"`
+				TeamSubmission   int `json:"teamsubmission"`
+				Configs          []struct {
+					Plugin  string `json:"plugin"`
+					Subtype string `json:"subtype"`
+					Name    string `json:"name"`
+					Value   string `json:"value"`
+				} `json:"configs"`
+			} `json:"assignments"`
+		} `json:"courses"`
+	}
+	if err := h.moodleCall(ctx, "mod_assign_get_assignments", nil, &resp); err != nil {
+		return moodleAssignConfig{}, err
+	}
+	for _, c := range resp.Courses {
+		for _, a := range c.Assignments {
+			if a.ID != assignID {
+				continue
+			}
+			cfg := moodleAssignConfig{drafts: a.SubmissionDrafts != 0, team: a.TeamSubmission != 0}
+			for _, conf := range a.Configs {
+				if conf.Plugin != "file" || conf.Subtype != "assignsubmission" {
+					continue
+				}
+				switch conf.Name {
+				case "enabled":
+					cfg.files = conf.Value == "1"
+				case "maxfilesubmissions":
+					cfg.maxFiles, _ = strconv.Atoi(conf.Value)
+				case "maxsubmissionsizebytes":
+					cfg.maxBytes, _ = strconv.ParseInt(conf.Value, 10, 64)
+				}
+			}
+			return cfg, nil
+		}
+	}
+	return moodleAssignConfig{}, fmt.Errorf("assignment %d is not in any of your courses", assignID)
 }
 
 // decodeMoodleFiles checks the input files and decodes their content.
@@ -317,7 +393,7 @@ func (h *hub) moodleUploadBatch(ctx context.Context, site string, itemID int, pa
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	req.Header.Set("Accept", "application/json")
 	var raw json.RawMessage
-	if err = h.doJSON(req, &raw); err != nil {
+	if err = h.doJSONWith(h.moodleClient, req, &raw); err != nil {
 		return 0, fmt.Errorf("upload: %w", err)
 	}
 	if len(raw) > 0 && raw[0] == '{' {
@@ -370,7 +446,7 @@ func (h *hub) moodleDownload(ctx context.Context, site, fileURL string, limit in
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := h.client.Do(req)
+	resp, err := h.moodleClient.Do(req)
 	if err != nil {
 		return nil, cleanURLError(err)
 	}
@@ -405,15 +481,6 @@ func (h *hub) moodleDownload(ctx context.Context, site, fileURL string, limit in
 	return data, nil
 }
 
-func hasPlugin(sub *moodleStatusSubmission, typ string) bool {
-	for _, p := range sub.Plugins {
-		if p.Type == typ {
-			return true
-		}
-	}
-	return false
-}
-
 // pluginFiles lists the files of one file area of a submission plugin.
 func pluginFiles(sub *moodleStatusSubmission, typ, area string) []moodleStatusFile {
 	var out []moodleStatusFile
@@ -430,10 +497,8 @@ func pluginFiles(sub *moodleStatusSubmission, typ, area string) []moodleStatusFi
 	return out
 }
 
-// onlineText returns the submission's online text in a form that can be
-// saved again: Moodle returns it with embedded file links rewritten to full
-// URLs, which are turned back into @@PLUGINFILE@@ references (as the Moodle
-// app does). ok is false when the assignment has no online text.
+// onlineText returns the submission's online text as stored (from a raw
+// status read). ok is false when the assignment has no online text.
 func onlineText(sub *moodleStatusSubmission) (text string, format int, ok bool) {
 	if sub == nil {
 		return "", 0, false
@@ -443,40 +508,10 @@ func onlineText(sub *moodleStatusSubmission) (text string, format int, ok bool) 
 			continue
 		}
 		for _, f := range p.EditorFields {
-			if f.Name != "onlinetext" {
-				continue
+			if f.Name == "onlinetext" {
+				return f.Text, f.Format, true
 			}
-			text = f.Text
-			for _, a := range p.FileAreas {
-				for _, file := range a.Files {
-					if base := pluginfileBase(file.FileURL); base != "" {
-						text = strings.ReplaceAll(text, base, "@@PLUGINFILE@@/")
-						text = strings.ReplaceAll(text, strings.Replace(base, "/webservice/pluginfile.php/", "/pluginfile.php/", 1), "@@PLUGINFILE@@/")
-					}
-				}
-			}
-			return text, f.Format, true
 		}
 	}
 	return "", 0, false
-}
-
-// pluginfileBase is the URL prefix of a file area item, up to and including
-// the item id: ".../pluginfile.php/<context>/<component>/<area>/<item>/".
-func pluginfileBase(fileURL string) string {
-	_, rest, found := strings.Cut(fileURL, "/pluginfile.php/")
-	if !found {
-		return ""
-	}
-	// Skip context, component, area and item id.
-	end := len(fileURL) - len(rest)
-	for range 4 {
-		i := strings.IndexByte(rest, '/')
-		if i < 0 {
-			return ""
-		}
-		end += i + 1
-		rest = rest[i+1:]
-	}
-	return fileURL[:end]
 }
