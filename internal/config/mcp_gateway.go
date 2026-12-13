@@ -2,7 +2,7 @@ package config
 
 // forkSharedRoots are fork-only root sections that keep their place in both the
 // legacy and the v8 layout, so a v8 configuration write keeps them.
-var forkSharedRoots = []string{"mcp-gateway"}
+var forkSharedRoots = []string{"mcp-gateway", "channel-model-prefix"}
 
 // MCPGatewayConfig configures the MCP gateway served at /mcp. It aggregates
 // the tools of several upstream MCP servers behind the proxy's client API keys.
@@ -20,7 +20,7 @@ type MCPGatewayConfig struct {
 	// without an entry here sees every upstream.
 	Keys []MCPGatewayKeyAccess `yaml:"keys,omitempty" json:"keys,omitempty"`
 	// Connectors are built-in integrations whose accounts are linked on the
-	// gateway page (/mcp-gateway.html). Each one with a linked account serves
+	// management panel's gateway page. Each one with a linked account serves
 	// an upstream. See docs/mcp-gateway.md.
 	Connectors MCPGatewayConnectors `yaml:"connectors,omitempty" json:"connectors,omitempty"`
 }

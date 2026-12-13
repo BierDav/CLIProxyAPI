@@ -825,7 +825,7 @@ func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return applyAuthModelPrefixes(models, auth, cfg)
 }
 
 func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *coreauth.Auth, providerKey string) {
@@ -896,7 +896,7 @@ func (s *Service) applyAntigravityModelHints(ctx context.Context, auth *coreauth
 		// Older capability-only responses cannot revoke model entitlements.
 		aliasMap := buildAntigravityReverseAliasMapWithConfig(current, s.cfg)
 		return GlobalModelRegistry().ApplyClientModelCapabilities(current.ID, expectedRegEpoch, func(id string, info *ModelInfo) {
-			if _, ok := hints.WebSearchModelIDs[resolveAntigravityUpstreamModelID(id, current.Prefix, aliasMap)]; ok {
+			if _, ok := hints.WebSearchModelIDs[resolveAntigravityUpstreamModelID(id, current.Prefix, s.cfg.ChannelModelPrefixFor("antigravity"), aliasMap)]; ok {
 				info.SupportsWebSearch = true
 			}
 		})
@@ -1044,7 +1044,7 @@ func buildAntigravityReverseAliasMapWithConfig(auth *coreauth.Auth, cfg *config.
 	return aliasMap
 }
 
-func resolveAntigravityUpstreamModelID(modelID string, prefix string, aliasMap map[string]string) string {
+func resolveAntigravityUpstreamModelID(modelID string, prefix string, channelPrefix string, aliasMap map[string]string) string {
 	modelID = strings.ToLower(strings.TrimSpace(modelID))
 	prefix = strings.ToLower(strings.Trim(strings.TrimSpace(prefix), "/"))
 	unprefixed := modelID
@@ -1055,6 +1055,16 @@ func resolveAntigravityUpstreamModelID(modelID string, prefix string, aliasMap m
 		if upstream, ok := aliasMap[unprefixed]; ok && upstream != "" {
 			return upstream
 		}
+		// Fork patch "channel-model-prefix": "<account>/<rest>" stands for "agy/<rest>".
+		if channelPrefix != "" && unprefixed != modelID {
+			if upstream, ok := aliasMap[strings.ToLower(channelPrefix)+"/"+unprefixed]; ok && upstream != "" {
+				return upstream
+			}
+		}
+	}
+	// Fork patch "channel-model-prefix": "agy/<model>" names the same model.
+	if rest, ok := coreauth.TrimChannelModelPrefix(unprefixed, strings.ToLower(channelPrefix)); ok {
+		return resolveAntigravityUpstreamModelID(rest, "", "", aliasMap)
 	}
 	return unprefixed
 }

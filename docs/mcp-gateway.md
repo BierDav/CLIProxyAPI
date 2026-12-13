@@ -159,8 +159,13 @@ credentials of an account linked on the gateway page:
 
 ### The page
 
-`/mcp-gateway.html` asks for the management key and then calls the linking API
-under `/v8/management/mcp-gateway` (management key required):
+The page is part of the management panel: **MCP gateway** in the panel's
+navigation (`/management.html#/mcp-gateway`), from the fork's panel
+(BierDav/Cli-Proxy-API-Management-Center, which this fork downloads by default).
+It uses the panel's login and calls the linking API under
+`/v8/management/mcp-gateway` (management key required). The old standalone
+page `/mcp-gateway.html` redirects there. Both need the panel to be served
+(not with `disable-control-panel` or Home) and to be the fork's panel.
 
 | Path | Method | Purpose |
 | --- | --- | --- |
@@ -181,7 +186,8 @@ state carries the pending link sealed with AES-GCM under a key derived from the
 management secret (`MANAGEMENT_PASSWORD`, or else the configured key hash), so
 the callback can reach any replica. Each replica accepts a state once. Redirect
 URIs use `connectors.public-url`, or the origin of the
-request that started the link.
+request that started the link. After a successful link the callback sends the
+browser back to `/management.html#/mcp-gateway?linked=<kind>`.
 
 Linked accounts are written into the `mcp-gateway.connectors` section of the
 configuration through the normal management save, so they persist in the
