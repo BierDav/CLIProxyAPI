@@ -65,6 +65,8 @@ type settings struct {
 	// generation (a reload is in progress) and is denied, so a newly added key
 	// never runs ahead of its allowlist.
 	clientKeys map[string]bool
+	// publicURL is the configured external base URL, for upload URLs.
+	publicURL string
 }
 
 // Principal is an authenticated client: the key and the access provider that
@@ -198,7 +200,7 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 // so that one bad entry does not take the others down.
 func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settings, []error) {
 	var errs []error
-	out := settings{enabled: cfg.Enabled, clientKeys: make(map[string]bool, len(clientKeys))}
+	out := settings{enabled: cfg.Enabled, clientKeys: make(map[string]bool, len(clientKeys)), publicURL: cfg.Connectors.PublicURL}
 	for _, key := range clientKeys {
 		if key = strings.TrimSpace(key); key != "" {
 			out.clientKeys[key] = true
@@ -228,6 +230,10 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 	errs = append(errs, connectorErrs...)
 	for _, spec := range append(specs, connectors...) {
 		folded := strings.ToLower(spec.Name)
+		if folded == uploadUpstream {
+			errs = append(errs, fmt.Errorf("upstream name %q is reserved for the gateway's own tools", spec.Name))
+			continue
+		}
 		if seen[folded] {
 			errs = append(errs, fmt.Errorf("duplicate upstream name %q", spec.Name))
 			continue

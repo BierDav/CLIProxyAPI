@@ -178,9 +178,12 @@ func toolNames(t *testing.T, session *mcp.ClientSession) []string {
 	if result.CacheScope != "private" {
 		t.Fatalf("tools/list cacheScope = %q, want %q", result.CacheScope, "private")
 	}
+	// The gateway's own upload tool is covered in uploads_test.go.
 	names := make([]string, 0, len(result.Tools))
 	for _, tool := range result.Tools {
-		names = append(names, tool.Name)
+		if tool.Name != uploadToolName {
+			names = append(names, tool.Name)
+		}
 	}
 	slices.Sort(names)
 	return names
