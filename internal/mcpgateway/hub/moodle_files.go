@@ -121,12 +121,6 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 	if !cfg.drafts && !in.Finalize {
 		return MoodleSubmitFilesOutput{}, errors.New("this assignment has no drafts: saving submits it for grading; call again with finalize: true if the user wants that")
 	}
-	for _, u := range uploads {
-		if cfg.maxBytes > 0 && int64(len(u.data)) > cfg.maxBytes {
-			return MoodleSubmitFilesOutput{}, fmt.Errorf("%q is larger than the assignment's limit of %d bytes per file", u.name, cfg.maxBytes)
-		}
-	}
-
 	// The raw read returns the online text as stored, with @@PLUGINFILE@@
 	// references, so it can be saved back unchanged.
 	before, err := h.moodleStatus(ctx, in.AssignmentID, true)
@@ -154,6 +148,11 @@ func (h *hub) moodleSubmitFiles(ctx context.Context, in MoodleSubmitFilesInput) 
 	}
 	if cfg.maxFiles > 0 && len(uploads) > cfg.maxFiles {
 		return MoodleSubmitFilesOutput{}, fmt.Errorf("the submission would have %d files, but the assignment allows %d", len(uploads), cfg.maxFiles)
+	}
+	for _, u := range uploads {
+		if cfg.maxBytes > 0 && int64(len(u.data)) > cfg.maxBytes {
+			return MoodleSubmitFilesOutput{}, fmt.Errorf("%q is larger than the assignment's limit of %d bytes per file", cleanText(u.name, 200), cfg.maxBytes)
+		}
 	}
 
 	itemID, err := h.moodleUploadDraft(ctx, site, uploads)
