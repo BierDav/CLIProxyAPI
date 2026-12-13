@@ -13,6 +13,7 @@ func TestChannelModelPrefixExecutionModel(t *testing.T) {
 		"codex": {
 			{Name: "gpt-6.1-sol", Alias: "codex/gpt-6.1-sol"},
 			{Name: "gpt-5", Alias: "g5"},
+			{Name: "gpt-6.1-sol(high)", Alias: "codex/gpt-6.1-sol-high"},
 		},
 	})
 
@@ -31,6 +32,11 @@ func TestChannelModelPrefixExecutionModel(t *testing.T) {
 		// and the account prefix replaces the channel prefix.
 		{codex, "codex/gpt-6.1-sol", "gpt-6.1-sol"},
 		{codex, "codex-david/gpt-6.1-sol", "gpt-6.1-sol"},
+		// An account name reaches the channel alias even when the alias's
+		// upstream name differs from the rest.
+		{codex, "codex/gpt-6.1-sol-high", "gpt-6.1-sol(high)"},
+		{codex, "codex-david/gpt-6.1-sol-high", "gpt-6.1-sol(high)"},
+		{codex, "codex-david/g5", "gpt-5"},
 		// The rest after the channel prefix resolves through the aliases.
 		{codex, "codex/g5", "gpt-5"},
 		{codex, "gpt-6-sol", "gpt-6-sol"},
