@@ -93,6 +93,7 @@ type Gateway struct {
 	connectTimeout time.Duration
 	refreshSem     chan struct{}
 	handler        http.Handler
+	uploads        *uploads
 }
 
 // New returns a gateway configured from cfg. clientKeys are the config API
@@ -106,6 +107,7 @@ func newGateway(cfg config.MCPGatewayConfig, clientKeys []string, connectTimeout
 		gen:            &generation{upstreams: map[string]*entry{}},
 		connectTimeout: connectTimeout,
 		refreshSem:     make(chan struct{}, maxBackgroundRefreshes),
+		uploads:        newUploads(),
 	}
 	g.handler = mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
 		Stateless: true,
@@ -227,7 +229,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Pr
 	}
 	// Ask reverse proxies not to buffer the request-scoped SSE stream.
 	w.Header().Set("X-Accel-Buffering", "no")
-	g.handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
+	ctx := context.WithValue(r.Context(), principalKey{}, principal)
+	ctx = context.WithValue(ctx, baseURLKey{}, requestBase(g.current().settings.publicURL, r))
+	g.handler.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // serverFor builds the per-request server. Stateless mode gives every request
@@ -243,13 +247,36 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "tools/list":
-				return listTools(ctx, gen, principal), nil
+				result := listTools(ctx, gen, principal)
+				// Refs only help with tools the key may call.
+				if len(gen.allowedUpstreams(principal)) > 0 {
+					result.Tools = append(result.Tools, uploadTool)
+				}
+				return result, nil
 			case "tools/call":
 				call, ok := req.(*mcp.CallToolRequest)
 				if !ok || call.Params == nil {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing tool call parameters"}
 				}
-				return callTool(ctx, gen, principal, call.Params, call.Session)
+				if call.Params.Name == uploadToolName {
+					if len(gen.allowedUpstreams(principal)) == 0 {
+						return nil, unknownTool(call.Params.Name)
+					}
+					return g.callUploadTool(ctx), nil
+				}
+				// Expand refs only for calls the key may make; callTool
+				// rejects the others.
+				params := *call.Params
+				if upstreamName, _ := splitToolName(params.Name); upstreamName != "" {
+					if _, allowed := gen.lookupUpstream(principal, upstreamName); allowed {
+						args, errRefs := g.uploads.resolve(params.Arguments)
+						if errRefs != nil {
+							return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: errRefs.Error()}}}, nil
+						}
+						params.Arguments = args
+					}
+				}
+				return callTool(ctx, gen, principal, &params, call.Session)
 			}
 			return next(ctx, method, req)
 		}

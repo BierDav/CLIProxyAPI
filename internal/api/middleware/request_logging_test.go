@@ -698,6 +698,15 @@ func TestManagementV8RequestsAreNotLogged(t *testing.T) {
 	}
 }
 
+func TestMCPUploadsAreNotLogged(t *testing.T) {
+	if shouldLogRequest("/mcp/uploads/token") {
+		t.Error("an MCP gateway upload would be logged")
+	}
+	if !shouldLogRequest("/mcp") {
+		t.Error("/mcp is no longer logged")
+	}
+}
+
 type spyRequestLogger struct {
 	lastLogRequestID       string
 	lastStreamingRequestID string

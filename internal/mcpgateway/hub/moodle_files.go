@@ -32,7 +32,7 @@ const (
 // MoodleFileInput is one file of moodle_submit_files.
 type MoodleFileInput struct {
 	Name          string `json:"name" jsonschema:"file name with extension, without folders, for example report.pdf"`
-	ContentBase64 string `json:"content_base64,omitempty" jsonschema:"file content, base64 (standard alphabet); set this or content_text"`
+	ContentBase64 string `json:"content_base64,omitempty" jsonschema:"file content, base64 (standard alphabet), or for any larger file a ref from gateway__upload_file; set this or content_text"`
 	ContentText   string `json:"content_text,omitempty" jsonschema:"file content as UTF-8 text, for text files; set this or content_base64"`
 }
 
