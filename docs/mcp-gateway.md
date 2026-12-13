@@ -580,6 +580,10 @@ account (`mod_assign_save_submission`), replacing the current online text.
   `finalize: true` also submits it for grading
   (`mod_assign_submit_for_grading`, accepting the submission statement), which
   usually cannot be undone.
+- An assignment without drafts submits for grading on every save. The tool
+  reads its settings first (`mod_assign_get_assignments`), refuses a draft
+  request without writing, and with `finalize: true` does not call
+  `mod_assign_submit_for_grading` again.
 - Output: `{assignment_id, finalized, submission}` with the submission status
   read back afterwards (same shape as in `moodle_assignments`).
 - A Moodle warning (for example "submissions are closed") is a tool error.
