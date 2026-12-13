@@ -159,7 +159,7 @@ every key that may use at least one upstream:
    URL without shell-special characters, otherwise the tool asks to set
    `connectors.public-url`.
 2. The agent sends the file from its shell:
-   `curl --fail -sS --upload-file <path> '<upload_url>'` (PUT, or POST with
+   `curl --fail -sS --globoff --upload-file <path> '<upload_url>'` (PUT, or POST with
    the raw file as the body). No API key is needed: the 256-bit token is the
    credential, works once and expires after an hour. The answer is
    `201 {"ref": "cliproxy-upload:…", "size", "sha256", "expires_at"}`.
@@ -173,8 +173,9 @@ every key that may use at least one upstream:
    the key may call, and to at most 64 MiB of base64 per call.
 
 Limits: 32 MiB per file and 128 MiB for all live uploads together, counted
-before a body is read (the token is used up when its upload starts), and at
-most 256 upload URLs not used yet. The upstream's own limits still apply to the
+before a body is read. Any request to a live upload URL uses it up, whatever
+the outcome, so a failed upload needs a new URL and a logged upload path is
+never usable. At most 256 upload URLs not used yet. The upstream's own limits still apply to the
 expanded call: matrix-mcp reads requests without a size limit and accepts
 attachments up to 10 MiB, while an HTTP upstream built on the Go MCP SDK keeps
 its default 4 MiB per request (about 3 MiB of file) unless it raises

@@ -140,6 +140,20 @@ func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
 	if uploadResp.StatusCode != http.StatusCreated {
 		t.Fatalf("upload status = %d", uploadResp.StatusCode)
 	}
+	// A rejected request uses the URL up too, so a logged path is dead.
+	result, _ = session.CallTool(ctx, &mcp.CallToolParams{Name: "gateway__upload_file"})
+	rejectedURL, _ := result.StructuredContent.(map[string]any)["upload_url"].(string)
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		uploadReq, _ = http.NewRequest(method, rejectedURL, strings.NewReader("x"))
+		uploadResp, errUpload = http.DefaultClient.Do(uploadReq)
+		if errUpload != nil {
+			t.Fatal(errUpload)
+		}
+		_ = uploadResp.Body.Close()
+		if want := map[string]int{http.MethodGet: http.StatusMethodNotAllowed, http.MethodPut: http.StatusNotFound}[method]; uploadResp.StatusCode != want {
+			t.Fatalf("%s after a rejected request: %d, want %d", method, uploadResp.StatusCode, want)
+		}
+	}
 	uploadReq, _ = http.NewRequest(http.MethodPut, proxy.URL+"/mcp/uploads/guessed", strings.NewReader("x"))
 	if uploadResp, errUpload = http.DefaultClient.Do(uploadReq); errUpload != nil || uploadResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown upload token: %v %v", errUpload, uploadResp)

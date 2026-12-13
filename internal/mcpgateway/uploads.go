@@ -113,19 +113,27 @@ var (
 	errUploadFull = errors.New("the gateway holds too many uploaded files; wait for older uploads to expire")
 )
 
-// claim uses up token and reserves n bytes for its file, before the body is
-// read. A full store leaves the token usable for a later try.
-func (u *uploads) claim(token string, n int) error {
+// claim uses up token. Every request that reaches the upload handler with a
+// live token uses it up, whatever the outcome, so an upload path that an access
+// log records is never usable again.
+func (u *uploads) claim(token string) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.sweepLocked(u.now())
 	if _, ok := u.pending[token]; !ok {
 		return errUnknownUpload
 	}
+	delete(u.pending, token)
+	return nil
+}
+
+// reserve counts n bytes against the memory cap before a body is read.
+func (u *uploads) reserve(n int) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	if u.used+n > maxStoredUploadBytes {
 		return errUploadFull
 	}
-	delete(u.pending, token)
 	u.used += n
 	return nil
 }
@@ -219,12 +227,16 @@ func (u *uploads) resolve(raw json.RawMessage) (json.RawMessage, error) {
 // ServeUpload receives a file for an upload URL. The token in the path is the
 // only credential: it is random, works once and expires.
 func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPut && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "PUT, POST")
-		http.Error(w, "use PUT or POST with the file as the body", http.StatusMethodNotAllowed)
+	if err := g.uploads.claim(strings.TrimPrefix(r.URL.Path, UploadPathPrefix)); err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	token := strings.TrimPrefix(r.URL.Path, UploadPathPrefix)
+	// From here on the upload URL is used up; a failed upload needs a new one.
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "PUT, POST")
+		http.Error(w, "use PUT or POST with the file as the body; get a new upload URL", http.StatusMethodNotAllowed)
+		return
+	}
 	if r.ContentLength > maxUploadBytes {
 		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
@@ -233,12 +245,8 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength >= 0 {
 		reserved = int(r.ContentLength)
 	}
-	switch err := g.uploads.claim(token, reserved); {
-	case errors.Is(err, errUnknownUpload):
-		http.Error(w, err.Error(), http.StatusNotFound)
-		return
-	case err != nil:
-		http.Error(w, err.Error(), http.StatusInsufficientStorage)
+	if err := g.uploads.reserve(reserved); err != nil {
+		http.Error(w, err.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, int64(reserved)+1))
@@ -279,7 +287,7 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 var uploadTool = &mcp.Tool{
 	Name: uploadToolName,
 	Description: "Get a one-time URL to send a local file to the gateway, so its bytes never go through a tool call. " +
-		"Upload with: curl --fail -sS --upload-file <path> '<upload_url>'. The answer is JSON with a ref (" + uploadRefPrefix + "…). " +
+		"Upload with: curl --fail -sS --globoff --upload-file <path> '<upload_url>'. The answer is JSON with a ref (" + uploadRefPrefix + "…). " +
 		"Pass the ref as the value of any tool argument that expects base64 file content (body_base64, content_base64, attachment content, …); " +
 		"the gateway puts in the file's base64 before calling the tool. A ref works in any number of calls for an hour. " +
 		"Use this for every file larger than a few kilobytes instead of writing base64 into a tool call.",
@@ -331,7 +339,7 @@ func (g *Gateway) callUploadTool(ctx context.Context) *mcp.CallToolResult {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}
 	}
 	uploadURL := base + UploadPathPrefix + token
-	command := "curl --fail -sS --upload-file <path> '" + uploadURL + "'"
+	command := "curl --fail -sS --globoff --upload-file <path> '" + uploadURL + "'"
 	out := map[string]any{
 		"upload_url": uploadURL,
 		"expires_at": nowString(expires),
