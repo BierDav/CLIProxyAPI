@@ -584,6 +584,48 @@ account (`mod_assign_save_submission`), replacing the current online text.
   read back afterwards (same shape as in `moodle_assignments`).
 - A Moodle warning (for example "submissions are closed") is a tool error.
   The tool is annotated destructive, so clients ask before calling it.
+- Submitted files are kept.
+
+### moodle_submit_files
+
+Uploads files as the file submission of an assignment of the linked Moodle
+account. The files go to a new draft area of the user
+(`webservice/upload.php`, which needs file upload enabled in the mobile web
+service), then `mod_assign_save_submission` points the submission at that
+draft area.
+
+- Input: `{assignment_id, files, keep_existing?, finalize?}`. `files` holds 1-20
+  entries `{name, content_base64}` or `{name, content_text}` (UTF-8 text files),
+  at most 32 MiB together. `name` is a plain file name (no folders, none of
+  `/ \ : * ? " < > |`); names must be unique.
+- Before writing, the tool reads the assignment's settings
+  (`mod_assign_get_assignments` for all courses) and fails without changing
+  anything if the assignment takes no files, if a file is over the
+  assignment's size limit, or if the submission would have more files than
+  allowed. Moodle would otherwise drop those files without a warning, after
+  the old files are gone.
+- By default the files replace all files of the submission. With
+  `keep_existing: true` the current files are downloaded
+  (`webservice/pluginfile.php`, token in the POST body, only from the linked
+  site) and uploaded again next to the new ones; a new file with the same name
+  replaces the old one. Kept files count toward the 32 MiB and the file count.
+- The online text plugin saves whatever the request holds, so the tool sends
+  the current online text back. It reads it with `moodlewssettingraw=1` and
+  `moodlewssettingfileurl=0`, which return the stored text and format with
+  `@@PLUGINFILE@@` references, so the text is saved back unchanged.
+- Group assignments: files and text are read from the team submission, which
+  is where Moodle saves them.
+- `finalize` works as in `moodle_submit_text`. An assignment without drafts
+  submits for grading on every save, so the tool requires `finalize: true`
+  for it and does not call `mod_assign_submit_for_grading` again.
+- Output: `{assignment_id, finalized, files, submission}`; `files` lists every
+  file of the submission after saving (`{name, path?, size}`).
+- After saving, the tool reads the submission back and fails, before
+  finalizing, if a new or kept file is missing (for example a file type the
+  assignment does not accept).
+- Moodle requests carry the token in the body, and Go resends the body on 307
+  and 308 redirects. Moodle requests therefore refuse redirects to another
+  host and from https to http.
 
 ### Limits and follow-ups
 
