@@ -129,32 +129,33 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 	u := newUploads()
 	u.now = func() time.Time { return now }
 
-	if err := u.claim("missing", 1); err != errUnknownUpload {
+	if err := u.claim("missing"); err != errUnknownUpload {
 		t.Fatalf("unknown token: %v", err)
 	}
 	token, _, err := u.create()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = u.claim(token, 4); err != nil {
+	if err = u.claim(token); err != nil {
 		t.Fatal(err)
 	}
-	if err = u.claim(token, 4); err != errUnknownUpload {
+	if err = u.claim(token); err != errUnknownUpload {
 		t.Fatalf("second claim of one token: %v", err)
+	}
+	if err = u.reserve(4); err != nil {
+		t.Fatal(err)
 	}
 	ref, _ := u.store([]byte("data"), 4)
 	if data, ok := u.get(ref); !ok || string(data) != "data" {
 		t.Fatalf("get = %q %v", data, ok)
 	}
 
-	// The memory cap holds before a body is read: a reservation counts, and
-	// a refused claim leaves the token usable.
-	big, _, _ := u.create()
-	if err = u.claim(big, maxStoredUploadBytes); err != errUploadFull {
+	// The memory cap holds before a body is read: reservations count.
+	if err = u.reserve(maxStoredUploadBytes); err != errUploadFull {
 		t.Fatalf("over the memory cap: %v", err)
 	}
-	if err = u.claim(big, 10); err != nil {
-		t.Fatalf("claim after a refused one: %v", err)
+	if err = u.reserve(10); err != nil {
+		t.Fatalf("reserve after a refused one: %v", err)
 	}
 	u.release(10)
 
@@ -163,7 +164,7 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 	if _, ok := u.get(ref); ok {
 		t.Fatal("file still there after its TTL")
 	}
-	if err = u.claim(stale, 1); err != errUnknownUpload {
+	if err = u.claim(stale); err != errUnknownUpload {
 		t.Fatalf("expired upload URL: %v", err)
 	}
 	if u.used != 0 {
@@ -180,9 +181,8 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 // A small call that repeats a ref cannot expand into an unbounded payload.
 func TestUploadsExpansionCap(t *testing.T) {
 	u := newUploads()
-	token, _, _ := u.create()
 	size := maxUploadBytes / 2
-	if err := u.claim(token, size); err != nil {
+	if err := u.reserve(size); err != nil {
 		t.Fatal(err)
 	}
 	ref, _ := u.store(make([]byte, size), size)
