@@ -21,6 +21,12 @@ func TestMoodleSubmitText(t *testing.T) {
 		fn := r.URL.Query().Get("wsfunction")
 		calls = append(calls, fn)
 		switch fn {
+		case "mod_assign_get_assignments":
+			writeJSON(w, 200, map[string]any{"courses": []any{map[string]any{"id": 1, "assignments": []any{
+				map[string]any{"id": 11, "submissiondrafts": 1},
+				map[string]any{"id": 12, "submissiondrafts": 0},
+				map[string]any{"id": 99, "submissiondrafts": 1},
+			}}}})
 		case "mod_assign_save_submission":
 			if r.PostForm.Get("assignmentid") == "99" {
 				writeJSON(w, 200, []any{map[string]any{"item": "x", "message": "Submissions are closed"}})
@@ -38,7 +44,7 @@ func TestMoodleSubmitText(t *testing.T) {
 			writeJSON(w, 200, []any{})
 		case "mod_assign_get_submission_status":
 			status := "draft"
-			if strings.Contains(strings.Join(calls, ","), "mod_assign_submit_for_grading") {
+			if strings.Contains(strings.Join(calls, ","), "mod_assign_submit_for_grading") || r.PostForm.Get("assignid") == "12" {
 				status = "submitted"
 			}
 			writeJSON(w, 200, map[string]any{"lastattempt": map[string]any{"submission": map[string]any{"status": status, "timemodified": testNow.Unix()}}})
@@ -66,6 +72,21 @@ func TestMoodleSubmitText(t *testing.T) {
 	if _, err = h.moodleSubmit(ctx, MoodleSubmitInput{AssignmentID: 99, Text: "late"}); err == nil || !strings.Contains(err.Error(), "Submissions are closed") {
 		t.Fatalf("closed assignment: %v", err)
 	}
+	// Without drafts, a draft request is refused before any write, and
+	// finalize does not call submit_for_grading after the save submitted.
+	calls = nil
+	if _, err = h.moodleSubmit(ctx, MoodleSubmitInput{AssignmentID: 12, Text: "x"}); err == nil || !strings.Contains(err.Error(), "no drafts") {
+		t.Fatalf("no-drafts draft: %v", err)
+	}
+	if strings.Contains(strings.Join(calls, ","), "save_submission") {
+		t.Fatal("a refused draft request saved")
+	}
+	calls = nil
+	out, err = h.moodleSubmit(ctx, MoodleSubmitInput{AssignmentID: 12, Text: "x", Finalize: true})
+	if err != nil || !out.Finalized || out.Submission.Status != "submitted" || strings.Contains(strings.Join(calls, ","), "submit_for_grading") {
+		t.Fatalf("no-drafts finalize: %+v %v (calls %v)", out, err, calls)
+	}
+
 	for _, bad := range []MoodleSubmitInput{{AssignmentID: 0, Text: "x"}, {AssignmentID: 1, Text: "  "}} {
 		if _, err = h.moodleSubmit(ctx, bad); err == nil {
 			t.Fatalf("%+v accepted", bad)
