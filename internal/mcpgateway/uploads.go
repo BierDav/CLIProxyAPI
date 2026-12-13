@@ -238,7 +238,7 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.ContentLength > maxUploadBytes {
-		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
+		http.Error(w, fmt.Sprintf("the file is larger than %d bytes; get a new upload URL for a smaller file", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
 	reserved := maxUploadBytes

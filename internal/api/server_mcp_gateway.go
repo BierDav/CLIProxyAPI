@@ -34,10 +34,9 @@ func (s *Server) setupMCPGatewayRoutes(cfg *config.Config) {
 	// Upload URLs carry their own one-time token instead of an API key, so a
 	// shell without the key can send a file (see mcpgateway/uploads.go).
 	upload := gin.WrapF(func(w http.ResponseWriter, r *http.Request) { s.mcpGateway.ServeUpload(w, r) })
-	// GET is routed too, so a stray GET uses the URL up like any request.
-	for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodGet} {
-		s.engine.Handle(method, mcpgateway.UploadPathPrefix+":token", s.mcpGatewayEnabled, upload)
-	}
+	// Every method reaches the handler, so any request uses the URL up and a
+	// logged upload path is never usable.
+	s.engine.Any(mcpgateway.UploadPathPrefix+":token", s.mcpGatewayEnabled, upload)
 }
 
 // mcpGatewayEnabled answers 404 before authentication when the gateway is off.
