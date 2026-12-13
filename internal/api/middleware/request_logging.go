@@ -566,6 +566,10 @@ func shouldLogRequest(path string) bool {
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {
 		return false
 	}
+	// MCP gateway uploads carry whole files and a one-time token in the path.
+	if strings.HasPrefix(path, "/mcp/uploads/") {
+		return false
+	}
 
 	return true
 }
