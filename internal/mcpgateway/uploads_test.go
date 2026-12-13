@@ -71,7 +71,7 @@ func TestGatewayUploadsEndToEnd(t *testing.T) {
 	if err != nil || list.Tools[len(list.Tools)-1].Name != uploadToolName {
 		t.Fatalf("tools/list: %v", err)
 	}
-	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: uploadToolName, Arguments: map[string]any{"name": "abgabe.pdf"}})
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: uploadToolName, Arguments: map[string]any{}})
 	if err != nil || res.IsError {
 		t.Fatalf("upload tool: %v %+v", err, res)
 	}
@@ -129,42 +129,93 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 	u := newUploads()
 	u.now = func() time.Time { return now }
 
-	if _, _, err := u.put("missing", []byte("x")); err != errUnknownUpload {
+	if err := u.claim("missing", 1); err != errUnknownUpload {
 		t.Fatalf("unknown token: %v", err)
 	}
-	token, _, err := u.create("a")
+	token, _, err := u.create()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref, _, err := u.put(token, []byte("data"))
-	if err != nil {
+	if err = u.claim(token, 4); err != nil {
 		t.Fatal(err)
 	}
+	if err = u.claim(token, 4); err != errUnknownUpload {
+		t.Fatalf("second claim of one token: %v", err)
+	}
+	ref, _ := u.store([]byte("data"), 4)
 	if data, ok := u.get(ref); !ok || string(data) != "data" {
 		t.Fatalf("get = %q %v", data, ok)
 	}
 
-	// The memory cap counts every live file.
-	big, _, _ := u.create("big")
-	if _, _, err = u.put(big, make([]byte, maxStoredUploadBytes)); err != errUploadFull {
+	// The memory cap holds before a body is read: a reservation counts, and
+	// a refused claim leaves the token usable.
+	big, _, _ := u.create()
+	if err = u.claim(big, maxStoredUploadBytes); err != errUploadFull {
 		t.Fatalf("over the memory cap: %v", err)
 	}
+	if err = u.claim(big, 10); err != nil {
+		t.Fatalf("claim after a refused one: %v", err)
+	}
+	u.release(10)
 
-	stale, _, _ := u.create("stale")
+	stale, _, _ := u.create()
 	now = now.Add(uploadTTL)
 	if _, ok := u.get(ref); ok {
 		t.Fatal("file still there after its TTL")
 	}
-	if _, _, err = u.put(stale, []byte("x")); err != errUnknownUpload {
+	if err = u.claim(stale, 1); err != errUnknownUpload {
 		t.Fatalf("expired upload URL: %v", err)
 	}
-	if u.stored != 0 {
-		t.Fatalf("stored = %d after expiry", u.stored)
+	if u.used != 0 {
+		t.Fatalf("used = %d after expiry", u.used)
 	}
 
 	// Arguments without refs are passed through byte for byte.
 	raw := json.RawMessage(`{"a": [1, 2], "b": "text"}`)
 	if got, errResolve := u.resolve(raw); errResolve != nil || string(got) != string(raw) {
 		t.Fatalf("resolve without refs = %s %v", got, errResolve)
+	}
+}
+
+// A small call that repeats a ref cannot expand into an unbounded payload.
+func TestUploadsExpansionCap(t *testing.T) {
+	u := newUploads()
+	token, _, _ := u.create()
+	size := maxUploadBytes / 2
+	if err := u.claim(token, size); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := u.store(make([]byte, size), size)
+	one := `"` + ref + `"`
+	if _, err := u.resolve(json.RawMessage(`{"a":` + one + `}`)); err != nil {
+		t.Fatalf("one ref: %v", err)
+	}
+	if _, err := u.resolve(json.RawMessage(`{"a":[` + strings.Repeat(one+",", 4) + one + `]}`)); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("repeated ref: %v", err)
+	}
+}
+
+func TestUploadBase(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://ai.example.at":        "https://ai.example.at",
+		"https://ai.example.at/proxy/": "https://ai.example.at/proxy",
+		"http://127.0.0.1:8317":        "http://127.0.0.1:8317",
+		"https://evil'host":            "",
+		"https://a.example/x';rm -rf ": "",
+		"javascript:alert(1)":          "",
+		"https://user@ai.example.at":   "",
+		"":                             "",
+	} {
+		got, ok := uploadBase(context.WithValue(context.Background(), baseURLKey{}, raw))
+		if got != want || ok != (want != "") {
+			t.Errorf("uploadBase(%q) = %q %v, want %q", raw, got, ok, want)
+		}
+	}
+}
+
+func TestUploadUpstreamNameIsReserved(t *testing.T) {
+	out, errs := normalizeSettings(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("Gateway", "http://127.0.0.1:1")}}, nil)
+	if len(out.upstreams) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "reserved") {
+		t.Fatalf("upstreams %d, errs %v", len(out.upstreams), errs)
 	}
 }

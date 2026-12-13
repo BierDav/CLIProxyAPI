@@ -230,6 +230,10 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 	errs = append(errs, connectorErrs...)
 	for _, spec := range append(specs, connectors...) {
 		folded := strings.ToLower(spec.Name)
+		if folded == uploadUpstream {
+			errs = append(errs, fmt.Errorf("upstream name %q is reserved for the gateway's own tools", spec.Name))
+			continue
+		}
 		if seen[folded] {
 			errs = append(errs, fmt.Errorf("duplicate upstream name %q", spec.Name))
 			continue

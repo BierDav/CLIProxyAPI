@@ -153,9 +153,11 @@ tokens. And `/mcp` takes at most 4 MiB per request (the Go MCP SDK's limit).
 The gateway therefore offers its own tool, `gateway__upload_file`, listed for
 every key that may use at least one upstream:
 
-1. `gateway__upload_file` (optional `name`) returns a one-time `upload_url`,
+1. `gateway__upload_file` returns a one-time `upload_url`,
    `<public-url>/mcp/uploads/<token>` (the request's origin when `public-url`
-   is unset), and the command to use it.
+   is unset), and the command to use it. The base URL must be a plain http(s)
+   URL without shell-special characters, otherwise the tool asks to set
+   `connectors.public-url`.
 2. The agent sends the file from its shell:
    `curl --fail -sS --upload-file <path> '<upload_url>'` (PUT, or POST with
    the raw file as the body). No API key is needed: the 256-bit token is the
@@ -167,11 +169,17 @@ every key that may use at least one upstream:
    Before the call goes to the upstream, the gateway puts in the file's base64
    for every argument string that equals a ref. Text that only mentions a ref is
    left alone. An unknown or expired ref fails the call with a tool error. A ref
-   works in any number of calls for an hour.
+   works in any number of calls for an hour. Refs are expanded only for tools
+   the key may call, and to at most 64 MiB of base64 per call.
 
-Limits: 32 MiB per file and 128 MiB for all live uploads together, and at most
-256 upload URLs not used yet. The upstream's own limits still apply; for
-example, matrix-mcp accepts attachments up to 10 MiB. Uploads live in the active
+Limits: 32 MiB per file and 128 MiB for all live uploads together, counted
+before a body is read (the token is used up when its upload starts), and at
+most 256 upload URLs not used yet. The upstream's own limits still apply to the
+expanded call: matrix-mcp reads requests without a size limit and accepts
+attachments up to 10 MiB, while an HTTP upstream built on the Go MCP SDK keeps
+its default 4 MiB per request (about 3 MiB of file) unless it raises
+`MaxRequestBodyBytes`. The in-process `hub` has no request limit. The upstream
+name `gateway` is reserved for these tools. Uploads live in the active
 replica's memory, so a failover loses them and the agent uploads again.
 Request logging skips `/mcp/uploads/`, so file content and upload tokens
 never reach the request log. The `/mcp` calls carry only the ref.
