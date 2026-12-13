@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,11 +37,16 @@ const (
 	// UploadPathPrefix is where upload URLs point: UploadPathPrefix + token.
 	UploadPathPrefix = "/mcp/uploads/"
 	// uploadToolName is the gateway's own tool that hands out upload URLs.
-	uploadToolName = "gateway" + toolSeparator + "upload_file"
+	uploadToolName = uploadUpstream + toolSeparator + "upload_file"
+	// uploadUpstream is the prefix of the gateway's own tools; no upstream may
+	// use it.
+	uploadUpstream = "gateway"
 	// uploadRefPrefix starts every ref.
 	uploadRefPrefix = "cliproxy-upload:"
 
 	maxUploadBytes = 32 << 20
+	// maxExpandedBytes caps the base64 one call's refs expand to.
+	maxExpandedBytes = 64 << 20
 	// maxStoredUploadBytes caps the memory all live uploads may use.
 	maxStoredUploadBytes = 128 << 20
 	// maxPendingUploads caps the upload URLs not used yet.
@@ -48,49 +54,45 @@ const (
 	uploadTTL         = time.Hour
 )
 
-type pendingUpload struct {
-	name    string
-	expires time.Time
-}
-
 type storedUpload struct {
-	name    string
 	data    []byte
 	expires time.Time
 }
 
-// uploads holds upload URLs not used yet (by token) and uploaded files (by
-// ref).
+// uploads holds upload URLs not used yet (token to expiry) and uploaded files
+// (by ref).
 type uploads struct {
 	now func() time.Time
 
 	mu      sync.Mutex
-	pending map[string]pendingUpload
+	pending map[string]time.Time
 	files   map[string]*storedUpload
-	stored  int
+	// used counts the bytes of stored files plus those reserved by uploads in
+	// progress, so the memory cap holds before a body is read.
+	used int
 }
 
 func newUploads() *uploads {
-	return &uploads{now: time.Now, pending: map[string]pendingUpload{}, files: map[string]*storedUpload{}}
+	return &uploads{now: time.Now, pending: map[string]time.Time{}, files: map[string]*storedUpload{}}
 }
 
 // sweepLocked drops expired upload URLs and files.
 func (u *uploads) sweepLocked(now time.Time) {
-	for token, p := range u.pending {
-		if !now.Before(p.expires) {
+	for token, expires := range u.pending {
+		if !now.Before(expires) {
 			delete(u.pending, token)
 		}
 	}
 	for ref, f := range u.files {
 		if !now.Before(f.expires) {
-			u.stored -= len(f.data)
+			u.used -= len(f.data)
 			delete(u.files, ref)
 		}
 	}
 }
 
 // create returns a token for one upload.
-func (u *uploads) create(name string) (string, time.Time, error) {
+func (u *uploads) create() (string, time.Time, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	now := u.now()
@@ -100,35 +102,51 @@ func (u *uploads) create(name string) (string, time.Time, error) {
 	}
 	token := randomToken(32)
 	expires := now.Add(uploadTTL)
-	u.pending[token] = pendingUpload{name: name, expires: expires}
+	u.pending[token] = expires
 	return token, expires, nil
 }
 
-// errUploadFull reports that the uploads would use more memory than allowed.
-var errUploadFull = errors.New("the gateway holds too many uploaded files; wait for older uploads to expire")
+var (
+	errUnknownUpload = errors.New("unknown, used or expired upload URL")
+	// errUploadFull reports that the uploads would use more memory than
+	// allowed.
+	errUploadFull = errors.New("the gateway holds too many uploaded files; wait for older uploads to expire")
+)
 
-// put stores data for token, which is used up, and returns the file's ref.
-func (u *uploads) put(token string, data []byte) (string, time.Time, error) {
+// claim uses up token and reserves n bytes for its file, before the body is
+// read. A full store leaves the token usable for a later try.
+func (u *uploads) claim(token string, n int) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	now := u.now()
-	u.sweepLocked(now)
-	p, ok := u.pending[token]
-	if !ok {
-		return "", time.Time{}, errUnknownUpload
+	u.sweepLocked(u.now())
+	if _, ok := u.pending[token]; !ok {
+		return errUnknownUpload
 	}
-	if u.stored+len(data) > maxStoredUploadBytes {
-		return "", time.Time{}, errUploadFull
+	if u.used+n > maxStoredUploadBytes {
+		return errUploadFull
 	}
 	delete(u.pending, token)
-	ref := uploadRefPrefix + randomToken(18)
-	expires := now.Add(uploadTTL)
-	u.files[ref] = &storedUpload{name: p.name, data: data, expires: expires}
-	u.stored += len(data)
-	return ref, expires, nil
+	u.used += n
+	return nil
 }
 
-var errUnknownUpload = errors.New("unknown, used or expired upload URL")
+// release gives back a reservation of a failed upload.
+func (u *uploads) release(n int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.used -= n
+}
+
+// store keeps data, whose upload had reserved bytes, and returns its ref.
+func (u *uploads) store(data []byte, reserved int) (string, time.Time) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.used += len(data) - reserved
+	ref := uploadRefPrefix + randomToken(18)
+	expires := u.now().Add(uploadTTL)
+	u.files[ref] = &storedUpload{data: data, expires: expires}
+	return ref, expires
+}
 
 // get returns the bytes of an uploaded file.
 func (u *uploads) get(ref string) ([]byte, bool) {
@@ -176,13 +194,22 @@ func (u *uploads) resolve(raw json.RawMessage) (json.RawMessage, error) {
 	if len(hits) == 0 {
 		return raw, nil
 	}
-	doc := ojson.NewDoc(raw)
-	for _, h := range hits {
+	files := make([][]byte, len(hits))
+	expanded := 0
+	for i, h := range hits {
 		data, ok := u.get(h.ref)
 		if !ok {
 			return nil, fmt.Errorf("%s is unknown or expired; upload the file again with %s", h.ref, uploadToolName)
 		}
-		if err := doc.Set(h.path, base64.StdEncoding.EncodeToString(data)); err != nil {
+		files[i] = data
+		expanded += base64.StdEncoding.EncodedLen(len(data))
+		if expanded > maxExpandedBytes {
+			return nil, fmt.Errorf("the files in this call are larger than %d bytes of base64 together", maxExpandedBytes)
+		}
+	}
+	doc := ojson.NewDoc(raw)
+	for i, h := range hits {
+		if err := doc.Set(h.path, base64.StdEncoding.EncodeToString(files[i])); err != nil {
 			return nil, fmt.Errorf("insert the upload at %s: %w", h.path, err)
 		}
 	}
@@ -198,32 +225,15 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimPrefix(r.URL.Path, UploadPathPrefix)
-	g.uploads.mu.Lock()
-	_, known := g.uploads.pending[token]
-	g.uploads.mu.Unlock()
-	if token == "" || !known {
-		http.Error(w, errUnknownUpload.Error(), http.StatusNotFound)
-		return
-	}
 	if r.ContentLength > maxUploadBytes {
 		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
-	if err != nil {
-		http.Error(w, "could not read the file", http.StatusBadRequest)
-		return
+	reserved := maxUploadBytes
+	if r.ContentLength >= 0 {
+		reserved = int(r.ContentLength)
 	}
-	if len(data) > maxUploadBytes {
-		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
-		return
-	}
-	if len(data) == 0 {
-		http.Error(w, "the file is empty", http.StatusBadRequest)
-		return
-	}
-	ref, expires, err := g.uploads.put(token, data)
-	switch {
+	switch err := g.uploads.claim(token, reserved); {
 	case errors.Is(err, errUnknownUpload):
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -231,6 +241,22 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInsufficientStorage)
 		return
 	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(reserved)+1))
+	switch {
+	case err != nil:
+		g.uploads.release(reserved)
+		http.Error(w, "could not read the file", http.StatusBadRequest)
+		return
+	case len(data) > reserved:
+		g.uploads.release(reserved)
+		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
+		return
+	case len(data) == 0:
+		g.uploads.release(reserved)
+		http.Error(w, "the file is empty", http.StatusBadRequest)
+		return
+	}
+	ref, expires := g.uploads.store(data, reserved)
 	sum := sha256.Sum256(data)
 	body, err := json.Marshal(map[string]any{
 		"ref":        ref,
@@ -257,12 +283,7 @@ var uploadTool = &mcp.Tool{
 		"Pass the ref as the value of any tool argument that expects base64 file content (body_base64, content_base64, attachment content, …); " +
 		"the gateway puts in the file's base64 before calling the tool. A ref works in any number of calls for an hour. " +
 		"Use this for every file larger than a few kilobytes instead of writing base64 into a tool call.",
-	InputSchema: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"name": map[string]any{"type": "string", "description": "file name, for your own reference"},
-		},
-	},
+	InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 	OutputSchema: map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -280,18 +301,32 @@ func boolPtr(v bool) *bool { return &v }
 
 type baseURLKey struct{}
 
-// callUploadTool answers gateway__upload_file.
-func (g *Gateway) callUploadTool(ctx context.Context, params *mcp.CallToolParamsRaw) *mcp.CallToolResult {
-	var in struct {
-		Name string `json:"name"`
+// uploadBase is the gateway's external base URL for this request, if it is a
+// plain http(s) URL. Its characters are limited so that it is safe inside the
+// single-quoted shell command the tool returns.
+func uploadBase(ctx context.Context) (string, bool) {
+	raw, _ := ctx.Value(baseURLKey{}).(string)
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false
 	}
-	if len(params.Arguments) > 0 && string(params.Arguments) != "null" {
-		if err := json.Unmarshal(params.Arguments, &in); err != nil {
-			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "arguments must be an object with an optional name"}}}
+	path := strings.TrimRight(parsed.Path, "/")
+	for _, c := range parsed.Host + path {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune(".-_:[]/", c)) {
+			return "", false
 		}
 	}
-	base, _ := ctx.Value(baseURLKey{}).(string)
-	token, expires, err := g.uploads.create(strings.TrimSpace(in.Name))
+	return parsed.Scheme + "://" + parsed.Host + path, true
+}
+
+// callUploadTool answers gateway__upload_file.
+func (g *Gateway) callUploadTool(ctx context.Context) *mcp.CallToolResult {
+	base, ok := uploadBase(ctx)
+	if !ok {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "the gateway cannot tell its own address; set connectors.public-url"}}}
+	}
+	token, expires, err := g.uploads.create()
 	if err != nil {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}
 	}

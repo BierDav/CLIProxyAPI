@@ -262,14 +262,20 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 					if len(gen.allowedUpstreams(principal)) == 0 {
 						return nil, unknownTool(call.Params.Name)
 					}
-					return g.callUploadTool(ctx, call.Params), nil
+					return g.callUploadTool(ctx), nil
 				}
+				// Expand refs only for calls the key may make; callTool
+				// rejects the others.
 				params := *call.Params
-				args, errRefs := g.uploads.resolve(params.Arguments)
-				if errRefs != nil {
-					return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: errRefs.Error()}}}, nil
+				if upstreamName, _ := splitToolName(params.Name); upstreamName != "" {
+					if _, allowed := gen.lookupUpstream(principal, upstreamName); allowed {
+						args, errRefs := g.uploads.resolve(params.Arguments)
+						if errRefs != nil {
+							return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: errRefs.Error()}}}, nil
+						}
+						params.Arguments = args
+					}
 				}
-				params.Arguments = args
 				return callTool(ctx, gen, principal, &params, call.Session)
 			}
 			return next(ctx, method, req)
