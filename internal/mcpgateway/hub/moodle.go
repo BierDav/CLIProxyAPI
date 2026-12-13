@@ -290,43 +290,93 @@ func (h *hub) moodleSubmissions(ctx context.Context, assignments []MoodleAssignm
 	return nil
 }
 
-func (h *hub) moodleSubmission(ctx context.Context, assignID int) (MoodleSubmission, error) {
-	type submission struct {
-		Status       string `json:"status"`
-		TimeModified int64  `json:"timemodified"`
+// moodleStatusFile is a file of a submission file area.
+type moodleStatusFile struct {
+	FileName string `json:"filename"`
+	FilePath string `json:"filepath"`
+	FileSize int64  `json:"filesize"`
+	FileURL  string `json:"fileurl"`
+}
+
+// moodleStatusPlugin is the data of one submission plugin (file, onlinetext).
+type moodleStatusPlugin struct {
+	Type      string `json:"type"`
+	FileAreas []struct {
+		Area  string             `json:"area"`
+		Files []moodleStatusFile `json:"files"`
+	} `json:"fileareas"`
+	EditorFields []struct {
+		Name   string `json:"name"`
+		Text   string `json:"text"`
+		Format int    `json:"format"`
+	} `json:"editorfields"`
+}
+
+type moodleStatusSubmission struct {
+	Status       string               `json:"status"`
+	TimeModified int64                `json:"timemodified"`
+	Plugins      []moodleStatusPlugin `json:"plugins"`
+}
+
+// moodleStatus is the answer of mod_assign_get_submission_status.
+type moodleStatus struct {
+	LastAttempt *struct {
+		Submission     *moodleStatusSubmission `json:"submission"`
+		TeamSubmission *moodleStatusSubmission `json:"teamsubmission"`
+		GradingStatus  string                  `json:"gradingstatus"`
+	} `json:"lastattempt"`
+	Feedback *struct {
+		Grade json.RawMessage `json:"grade"`
+	} `json:"feedback"`
+}
+
+// current is the submission that counts: the user's own, or the team's for a
+// team assignment without an own submission. Nil if there is no attempt.
+func (s *moodleStatus) current() *moodleStatusSubmission {
+	la := s.LastAttempt
+	if la == nil {
+		return nil
 	}
-	var resp struct {
-		LastAttempt *struct {
-			Submission     *submission `json:"submission"`
-			TeamSubmission *submission `json:"teamsubmission"`
-			GradingStatus  string      `json:"gradingstatus"`
-		} `json:"lastattempt"`
-		Feedback *struct {
-			Grade json.RawMessage `json:"grade"`
-		} `json:"feedback"`
+	sub := la.Submission
+	if (sub == nil || sub.Status == "" || sub.Status == "new") && la.TeamSubmission != nil && la.TeamSubmission.Status != "" {
+		sub = la.TeamSubmission
 	}
-	if err := h.moodleCall(ctx, "mod_assign_get_submission_status", url.Values{"assignid": {strconv.Itoa(assignID)}}, &resp); err != nil {
-		return MoodleSubmission{}, err
-	}
+	return sub
+}
+
+// summary is the submission state returned by the tools.
+func (s *moodleStatus) summary() MoodleSubmission {
 	out := MoodleSubmission{Status: "none"}
-	if la := resp.LastAttempt; la != nil {
-		sub := la.Submission
-		if (sub == nil || sub.Status == "" || sub.Status == "new") && la.TeamSubmission != nil && la.TeamSubmission.Status != "" {
-			sub = la.TeamSubmission
+	if sub := s.current(); sub != nil {
+		switch sub.Status {
+		case "new", "draft", "submitted", "reopened":
+			out.Status = sub.Status
 		}
-		if sub != nil {
-			switch sub.Status {
-			case "new", "draft", "submitted", "reopened":
-				out.Status = sub.Status
-			}
-			out.LastModified = unixTime(sub.TimeModified)
-		}
-		out.Graded = la.GradingStatus == "graded"
+		out.LastModified = unixTime(sub.TimeModified)
 	}
-	if fb := resp.Feedback; fb != nil && len(fb.Grade) > 0 && string(fb.Grade) != "null" {
+	if s.LastAttempt != nil {
+		out.Graded = s.LastAttempt.GradingStatus == "graded"
+	}
+	if fb := s.Feedback; fb != nil && len(fb.Grade) > 0 && string(fb.Grade) != "null" {
 		out.Graded = true
 	}
-	return out, nil
+	return out
+}
+
+func (h *hub) moodleStatus(ctx context.Context, assignID int) (*moodleStatus, error) {
+	var resp moodleStatus
+	if err := h.moodleCall(ctx, "mod_assign_get_submission_status", url.Values{"assignid": {strconv.Itoa(assignID)}}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (h *hub) moodleSubmission(ctx context.Context, assignID int) (MoodleSubmission, error) {
+	status, err := h.moodleStatus(ctx, assignID)
+	if err != nil {
+		return MoodleSubmission{}, err
+	}
+	return status.summary(), nil
 }
 
 // unixTime formats a Moodle timestamp; 0 means unset.
