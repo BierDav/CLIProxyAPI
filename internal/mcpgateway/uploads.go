@@ -67,8 +67,8 @@ type uploads struct {
 	mu      sync.Mutex
 	pending map[string]time.Time
 	files   map[string]*storedUpload
-	// used counts the bytes of stored files plus those reserved by uploads in
-	// progress, so the memory cap holds before a body is read.
+	// used counts the bytes of stored files plus those uploads in progress
+	// have received, so the memory cap holds before a chunk is kept.
 	used int
 }
 
@@ -127,7 +127,15 @@ func (u *uploads) claim(token string) error {
 	return nil
 }
 
-// reserve counts n bytes against the memory cap before a body is read.
+// fits reports whether n more bytes would stay under the memory cap. It
+// reserves nothing; it only refuses an announced size early.
+func (u *uploads) fits(n int) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.used+n <= maxStoredUploadBytes
+}
+
+// reserve counts n bytes against the memory cap before they are kept.
 func (u *uploads) reserve(n int) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -138,18 +146,53 @@ func (u *uploads) reserve(n int) error {
 	return nil
 }
 
-// release gives back a reservation of a failed upload.
+// release gives back the bytes a failed upload had reserved.
 func (u *uploads) release(n int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.used -= n
 }
 
-// store keeps data, whose upload had reserved bytes, and returns its ref.
-func (u *uploads) store(data []byte, reserved int) (string, time.Time) {
+// errUploadTooLarge reports a body longer than maxUploadBytes.
+var errUploadTooLarge = fmt.Errorf("the file is larger than %d bytes", maxUploadBytes)
+
+// read reads an upload body and reserves each chunk as it arrives, so an
+// upload holds only the bytes it has sent, never the size it announced. An
+// upload that stalls part-way thus blocks no memory it does not use, and the
+// gateway needs no read timeout on the open connection. On error nothing stays
+// reserved.
+func (u *uploads) read(body io.Reader) (data []byte, err error) {
+	defer func() {
+		if err != nil {
+			u.release(len(data))
+			data = nil
+		}
+	}()
+	chunk := make([]byte, 64<<10)
+	for {
+		n, errRead := body.Read(chunk)
+		if n > 0 {
+			if len(data)+n > maxUploadBytes {
+				return data, errUploadTooLarge
+			}
+			if err = u.reserve(n); err != nil {
+				return data, err
+			}
+			data = append(data, chunk[:n]...)
+		}
+		switch {
+		case errRead == io.EOF:
+			return data, nil
+		case errRead != nil:
+			return data, errRead
+		}
+	}
+}
+
+// store keeps data, whose bytes read has reserved, and returns its ref.
+func (u *uploads) store(data []byte) (string, time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.used += len(data) - reserved
 	ref := uploadRefPrefix + randomToken(18)
 	expires := u.now().Add(uploadTTL)
 	u.files[ref] = &storedUpload{data: data, expires: expires}
@@ -241,30 +284,26 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("the file is larger than %d bytes; get a new upload URL for a smaller file", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
-	reserved := maxUploadBytes
-	if r.ContentLength >= 0 {
-		reserved = int(r.ContentLength)
+	if r.ContentLength > 0 && !g.uploads.fits(int(r.ContentLength)) {
+		http.Error(w, errUploadFull.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
+		return
 	}
-	if err := g.uploads.reserve(reserved); err != nil {
+	data, err := g.uploads.read(r.Body)
+	switch {
+	case errors.Is(err, errUploadTooLarge):
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	case errors.Is(err, errUploadFull):
 		http.Error(w, err.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
 		return
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, int64(reserved)+1))
-	switch {
 	case err != nil:
-		g.uploads.release(reserved)
 		http.Error(w, "could not read the file", http.StatusBadRequest)
 		return
-	case len(data) > reserved:
-		g.uploads.release(reserved)
-		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
-		return
 	case len(data) == 0:
-		g.uploads.release(reserved)
 		http.Error(w, "the file is empty", http.StatusBadRequest)
 		return
 	}
-	ref, expires := g.uploads.store(data, reserved)
+	ref, expires := g.uploads.store(data)
 	sum := sha256.Sum256(data)
 	body, err := json.Marshal(map[string]any{
 		"ref":        ref,
