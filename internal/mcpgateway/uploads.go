@@ -67,8 +67,8 @@ type uploads struct {
 	mu      sync.Mutex
 	pending map[string]time.Time
 	files   map[string]*storedUpload
-	// used counts the bytes of stored files plus those uploads in progress
-	// have received, so the memory cap holds before a chunk is kept.
+	// used counts the capacity of stored files' buffers and of those uploads
+	// in progress read into, so the memory cap holds before a buffer grows.
 	used int
 }
 
@@ -85,7 +85,7 @@ func (u *uploads) sweepLocked(now time.Time) {
 	}
 	for ref, f := range u.files {
 		if !now.Before(f.expires) {
-			u.used -= len(f.data)
+			u.used -= cap(f.data)
 			delete(u.files, ref)
 		}
 	}
@@ -156,31 +156,34 @@ func (u *uploads) release(n int) {
 // errUploadTooLarge reports a body longer than maxUploadBytes.
 var errUploadTooLarge = fmt.Errorf("the file is larger than %d bytes", maxUploadBytes)
 
-// read reads an upload body and reserves each chunk as it arrives, so an
-// upload holds only the bytes it has sent, never the size it announced. An
-// upload that stalls part-way thus blocks no memory it does not use, and the
-// gateway needs no read timeout on the open connection. On error nothing stays
-// reserved.
+// read reads an upload body straight into the buffer it keeps, and reserves
+// each growth of that buffer before making it. An upload thus holds about the
+// bytes it has sent, never the size it announced: one that stalls part-way
+// blocks no memory it does not use, and the gateway needs no read timeout on
+// the open connection. On error nothing stays reserved.
 func (u *uploads) read(body io.Reader) (data []byte, err error) {
 	defer func() {
 		if err != nil {
-			u.release(len(data))
+			u.release(cap(data))
 			data = nil
 		}
 	}()
-	chunk := make([]byte, 64<<10)
 	for {
-		n, errRead := body.Read(chunk)
-		if n > 0 {
-			if len(data)+n > maxUploadBytes {
-				return data, errUploadTooLarge
-			}
-			if err = u.reserve(n); err != nil {
+		if len(data) == cap(data) {
+			// Room for one byte past the limit tells a body that is too large.
+			grow := min(max(cap(data)/2, 512), maxUploadBytes+1-cap(data))
+			if err = u.reserve(grow); err != nil {
 				return data, err
 			}
-			data = append(data, chunk[:n]...)
+			next := make([]byte, len(data), cap(data)+grow)
+			copy(next, data)
+			data = next
 		}
+		n, errRead := body.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
 		switch {
+		case len(data) > maxUploadBytes:
+			return data, errUploadTooLarge
 		case errRead == io.EOF:
 			return data, nil
 		case errRead != nil:
@@ -189,7 +192,7 @@ func (u *uploads) read(body io.Reader) (data []byte, err error) {
 	}
 }
 
-// store keeps data, whose bytes read has reserved, and returns its ref.
+// store keeps data, whose capacity read has reserved, and returns its ref.
 func (u *uploads) store(data []byte) (string, time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
