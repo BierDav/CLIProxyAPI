@@ -52,12 +52,16 @@ func executeCopilotContextTest(t *testing.T, e *CopilotExecutor, u *copilotConte
 	auth := copilotFusionTestAuth(catalog...)
 	req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + model, Payload: []byte(`{"model":"` + model + `","stream":` + map[bool]string{true: "true", false: "false"}[stream] + `,"reasoning":{"effort":"medium","context":"all_turns"},"input":[{"role":"user","content":[{"type":"input_text","text":"Reply with exactly: pong"}]}]}`)}
 	opts := cliproxyexecutor.Options{SourceFormat: tr.FormatOpenAIResponse, OriginalRequest: req.Payload, Stream: stream}
-	opts = e.PlanRequestRoute(auth, req, opts)
-	if !stream {
-		_, err := e.Execute(u.ctx(t.Context()), auth, req, opts)
+	ctx := u.ctx(t.Context())
+	opts, err := e.PlanRequestRoute(ctx, auth, req, opts, false)
+	if err != nil {
 		return err
 	}
-	result, err := e.ExecuteStream(u.ctx(t.Context()), auth, req, opts)
+	if !stream {
+		_, err = e.Execute(ctx, auth, req, opts)
+		return err
+	}
+	result, err := e.ExecuteStream(ctx, auth, req, opts)
 	if err != nil {
 		return err
 	}
@@ -66,12 +70,12 @@ func executeCopilotContextTest(t *testing.T, e *CopilotExecutor, u *copilotConte
 	return nil
 }
 
-func TestCopilotAutoDropsAllTurnsForRefusingModel(t *testing.T) {
+func TestCopilotRemembersAllTurnsRefusal(t *testing.T) {
 	copilotCurrentTurnOnly.Delete("gpt-5.3-codex")
 	t.Cleanup(func() { copilotCurrentTurnOnly.Delete("gpt-5.3-codex") })
 	u := &copilotContextUpstream{t: t, selected: "gpt-5.3-codex", refuse: map[string]bool{"gpt-5.3-codex": true}}
 	e := NewCopilotExecutor(nil)
-	if err := executeCopilotContextTest(t, e, u, copilot.FusionModel, false, "gpt-5.3-codex"); err != nil {
+	if err := executeCopilotContextTest(t, e, u, "gpt-5.3-codex", false, "gpt-5.3-codex"); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(u.contexts, ","); got != "gpt-5.3-codex all_turns,gpt-5.3-codex " {
@@ -79,7 +83,7 @@ func TestCopilotAutoDropsAllTurnsForRefusingModel(t *testing.T) {
 	}
 	// The refusal is remembered: the next request leaves the field out up front.
 	u.contexts = nil
-	if err := executeCopilotContextTest(t, e, u, copilot.FusionModel, true, "gpt-5.3-codex"); err != nil {
+	if err := executeCopilotContextTest(t, e, u, "gpt-5.3-codex", true, "gpt-5.3-codex"); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(u.contexts, ","); got != "gpt-5.3-codex " {
