@@ -17,8 +17,8 @@ import (
 const (
 	// GeminiInteractionsAPIRevision is the Api-Revision header required for the Interactions API.
 	GeminiInteractionsAPIRevision = "2026-05-20"
-	// StreamScannerBuffer sets the scanner buffer capacity for streaming response chunks (50MB).
-	StreamScannerBuffer = 52_428_800
+	// StreamScannerBuffer sets the scanner buffer capacity for streaming response chunks (256 MiB, matching Hub 2.36.0).
+	StreamScannerBuffer = 256 * 1024 * 1024
 )
 
 // SanitizeGeminiInteractionsUnsupportedInputIDs aligns input step IDs with the
@@ -141,7 +141,7 @@ func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojs
 				changed = true
 			}
 		}
-		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
+		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
 			if item.Get(unsupportedField).Exists() {
 				if errDel := doc.Delete(itemPath + "." + unsupportedField); errDel == nil {
 					changed = true
