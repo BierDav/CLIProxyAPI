@@ -160,8 +160,9 @@ var errUploadTooLarge = fmt.Errorf("the file is larger than %d bytes", maxUpload
 // each growth of that buffer before making it. An upload thus holds about the
 // bytes it has sent, never the size it announced: one that stalls part-way
 // blocks no memory it does not use, and the gateway needs no read timeout on
-// the open connection. On error nothing stays reserved.
-func (u *uploads) read(body io.Reader) (data []byte, err error) {
+// the open connection. limit is the announced size, or maxUploadBytes; the
+// buffer never grows past limit+1. On error nothing stays reserved.
+func (u *uploads) read(body io.Reader, limit int) (data []byte, err error) {
 	defer func() {
 		if err != nil {
 			u.release(cap(data))
@@ -171,7 +172,7 @@ func (u *uploads) read(body io.Reader) (data []byte, err error) {
 	for {
 		if len(data) == cap(data) {
 			// Room for one byte past the limit tells a body that is too large.
-			grow := min(max(cap(data)/2, 512), maxUploadBytes+1-cap(data))
+			grow := min(max(cap(data)/2, 512), limit+1-cap(data))
 			if err = u.reserve(grow); err != nil {
 				return data, err
 			}
@@ -182,7 +183,7 @@ func (u *uploads) read(body io.Reader) (data []byte, err error) {
 		n, errRead := body.Read(data[len(data):cap(data)])
 		data = data[:len(data)+n]
 		switch {
-		case len(data) > maxUploadBytes:
+		case len(data) > limit:
 			return data, errUploadTooLarge
 		case errRead == io.EOF:
 			return data, nil
@@ -287,11 +288,17 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("the file is larger than %d bytes; get a new upload URL for a smaller file", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if r.ContentLength > 0 && !g.uploads.fits(int(r.ContentLength)) {
+	// An announced size bounds the buffer, and one that cannot fit is refused
+	// before the body is read.
+	limit := maxUploadBytes
+	if r.ContentLength >= 0 {
+		limit = int(r.ContentLength)
+	}
+	if r.ContentLength >= 0 && !g.uploads.fits(limit+1) {
 		http.Error(w, errUploadFull.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
 		return
 	}
-	data, err := g.uploads.read(r.Body)
+	data, err := g.uploads.read(r.Body, limit)
 	switch {
 	case errors.Is(err, errUploadTooLarge):
 		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
@@ -303,6 +310,7 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not read the file", http.StatusBadRequest)
 		return
 	case len(data) == 0:
+		g.uploads.release(cap(data))
 		http.Error(w, "the file is empty", http.StatusBadRequest)
 		return
 	}
