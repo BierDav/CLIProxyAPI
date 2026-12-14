@@ -265,7 +265,11 @@ func TestStalledUploadHoldsOnlyReceivedBytes(t *testing.T) {
 		unblock()
 		<-done
 	})
-	<-body.stalled
+	select {
+	case <-body.stalled:
+	case <-done:
+		t.Fatalf("the handler returned before the body stalled: %d %s", rec.Code, rec.Body)
+	}
 
 	g.uploads.mu.Lock()
 	used := g.uploads.used
@@ -309,16 +313,32 @@ func TestUploadSizeRefusals(t *testing.T) {
 		g.ServeUpload(rec, req)
 		return rec.Code
 	}
-	if err := g.uploads.reserve(maxStoredUploadBytes - 10); err != nil {
+	if err := g.uploads.reserve(maxStoredUploadBytes - 512); err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(unreadBody{t}, 11); code != http.StatusInsufficientStorage {
+	if code := serve(unreadBody{t}, 513); code != http.StatusInsufficientStorage {
 		t.Fatalf("announced size over the cap: %d", code)
 	}
-	if code := serve(strings.NewReader(strings.Repeat("x", 11)), -1); code != http.StatusInsufficientStorage {
+	if code := serve(strings.NewReader(strings.Repeat("x", 513)), -1); code != http.StatusInsufficientStorage {
 		t.Fatalf("unannounced size over the cap: %d", code)
 	}
-	g.uploads.release(maxStoredUploadBytes - 10)
+	// A body that fits exactly is taken, with its announced size or without.
+	if code := serve(strings.NewReader(strings.Repeat("x", 511)), 511); code != http.StatusCreated {
+		t.Fatalf("exact fit: %d", code)
+	}
+	g.uploads.files = map[string]*storedUpload{}
+	g.uploads.used = maxStoredUploadBytes - 512
+	if code := serve(strings.NewReader(strings.Repeat("x", 10)), -1); code != http.StatusCreated {
+		t.Fatalf("small unannounced body: %d", code)
+	}
+	g.uploads.files = map[string]*storedUpload{}
+	g.uploads.used = 0
+	if code := serve(strings.NewReader(""), 0); code != http.StatusBadRequest {
+		t.Fatalf("empty body: %d", code)
+	}
+	if code := serve(strings.NewReader(""), -1); code != http.StatusBadRequest {
+		t.Fatalf("empty unannounced body: %d", code)
+	}
 	if code := serve(bytes.NewReader(make([]byte, maxUploadBytes+1)), -1); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("unannounced body over the size limit: %d", code)
 	}
