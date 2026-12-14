@@ -14,12 +14,6 @@ branch = "patched"
 ignore = [".github/**", "docs/custom-fork.md"]
 
 [[patch]]
-id = "antigravity-function-call-ids"
-summary = "Synthesize missing functionCall IDs for Claude models on Antigravity"
-paths = ["internal/translator/antigravity/**"]
-tests = ["go test ./internal/translator/antigravity/..."]
-
-[[patch]]
 id = "claude-refresh-journal"
 summary = "Journal Claude OAuth refresh grants so a rotated refresh token is never lost"
 paths = [
@@ -31,19 +25,20 @@ tests = ["go test ./internal/auth/claude/... ./sdk/cliproxy/auth/..."]
 
 [[patch]]
 id = "copilot-plugin-parity"
-summary = "Copilot: serve every account chat model (picker-hidden and preset-less ones too), discover with the inference integration, and add Copilot Fusion (auto) with Fusion retries for explicit models"
+summary = "Copilot: serve every account chat model (picker-hidden and preset-less ones too), discover with the inference integration, and retry an explicit model GitHub refuses through a Copilot Fusion session"
 paths = [
   "internal/auth/copilot/catalog.go",
   "internal/auth/copilot/catalog_test.go",
   "internal/auth/copilot/client.go",
   "internal/auth/copilot/fusion.go",
+  "internal/auth/copilot/fusion_session.go",
   "internal/runtime/executor/copilot_executor.go",
   "internal/runtime/executor/copilot_executor_response.go",
   "internal/runtime/executor/copilot_executor_fusion_test.go",
-  "internal/runtime/executor/helps/copilot_fusion*.go",
+  "internal/runtime/executor/copilot_executor_reasoning_context_test.go",
+  "internal/runtime/executor/helps/copilot_fusion_session*.go",
   "sdk/cliproxy/copilot_catalogs_test.go",
-  "sdk/cliproxy/service_copilot_test.go",
-  "sdk/cliproxy/service_copilot_identity_test.go",
+  "sdk/cliproxy/service_copilot_auto_test.go",
 ]
 tests = ["go test ./internal/auth/copilot/... ./internal/runtime/executor/helps/... ./sdk/cliproxy/ && go test ./internal/runtime/executor/ -run Copilot"]
 

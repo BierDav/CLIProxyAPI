@@ -73,22 +73,12 @@ func executeCopilotFusionTest(t *testing.T, u *copilotFusionUpstream, auth *clip
 	req := cliproxyexecutor.Request{Model: copilot.ModelPrefix + model, Payload: []byte(`{"model":"` + model + `","input":[{"role":"system","content":"be brief"},{"role":"user","content":[{"type":"input_text","text":"Reply with exactly: pong"}]}]}`)}
 	opts := cliproxyexecutor.Options{SourceFormat: tr.FormatOpenAIResponse, OriginalRequest: req.Payload}
 	e := NewCopilotExecutor(nil)
-	opts = e.PlanRequestRoute(auth, req, opts)
-	return e.Execute(u.ctx(t.Context()), auth, req, opts)
-}
-
-func TestCopilotFusionSelectsModel(t *testing.T) {
-	u := &copilotFusionUpstream{t: t, selected: "gpt-6-luna"}
-	res, err := executeCopilotFusionTest(t, u, copilotFusionTestAuth("gpt-5.4-nano"), copilot.FusionModel)
+	ctx := u.ctx(t.Context())
+	opts, err := e.PlanRequestRoute(ctx, auth, req, opts, false)
 	if err != nil {
-		t.Fatal(err)
+		return cliproxyexecutor.Response{}, err
 	}
-	if u.autoCalls != 1 || len(u.inferences) != 1 || u.inferences[0] != "gpt-6-luna session-1" {
-		t.Fatalf("auto=%d inferences=%v, want one Fusion session for gpt-6-luna", u.autoCalls, u.inferences)
-	}
-	if !strings.Contains(string(res.Payload), "pong") {
-		t.Fatalf("response = %s", res.Payload)
-	}
+	return e.Execute(ctx, auth, req, opts)
 }
 
 func TestCopilotExplicitModelRetriesThroughFusion(t *testing.T) {
