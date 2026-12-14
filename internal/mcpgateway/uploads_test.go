@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,15 +144,16 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 	if err = u.claim(token); err != errUnknownUpload {
 		t.Fatalf("second claim of one token: %v", err)
 	}
-	if err = u.reserve(4); err != nil {
+	stored := []byte("data")
+	if err = u.reserve(cap(stored)); err != nil {
 		t.Fatal(err)
 	}
-	ref, _ := u.store([]byte("data"))
+	ref, _ := u.store(stored)
 	if data, ok := u.get(ref); !ok || string(data) != "data" {
 		t.Fatalf("get = %q %v", data, ok)
 	}
 
-	// The memory cap holds before a chunk is kept: reservations count.
+	// The memory cap holds before a buffer grows: reservations count.
 	if err = u.reserve(maxStoredUploadBytes); err != errUploadFull {
 		t.Fatalf("over the memory cap: %v", err)
 	}
@@ -258,24 +260,37 @@ func TestStalledUploadHoldsOnlyReceivedBytes(t *testing.T) {
 		g.ServeUpload(rec, req)
 		close(done)
 	}()
+	unblock := sync.OnceFunc(func() { close(body.stop) })
+	t.Cleanup(func() {
+		unblock()
+		<-done
+	})
 	<-body.stalled
 
 	g.uploads.mu.Lock()
 	used := g.uploads.used
 	g.uploads.mu.Unlock()
-	if used != 1000 {
-		t.Fatalf("a stalled upload holds %d bytes, want the 1000 it sent", used)
+	if used < 1000 || used > 2000 {
+		t.Fatalf("a stalled upload holds %d bytes for the 1000 it sent", used)
 	}
-	if err = g.uploads.reserve(maxStoredUploadBytes - 1000); err != nil {
+	if err = g.uploads.reserve(maxStoredUploadBytes - used); err != nil {
 		t.Fatalf("the rest of the memory cap is not free: %v", err)
 	}
-	g.uploads.release(maxStoredUploadBytes - 1000)
+	g.uploads.release(maxStoredUploadBytes - used)
 
-	close(body.stop)
+	unblock()
 	<-done
 	if rec.Code != http.StatusBadRequest || g.uploads.used != 0 {
 		t.Fatalf("broken upload: status %d, used %d", rec.Code, g.uploads.used)
 	}
+}
+
+// unreadBody fails the test if the handler reads it.
+type unreadBody struct{ t *testing.T }
+
+func (b unreadBody) Read([]byte) (int, error) {
+	b.t.Error("the body was read")
+	return 0, io.EOF
 }
 
 // An upload whose announced size does not fit is refused before its body is
@@ -297,7 +312,7 @@ func TestUploadSizeRefusals(t *testing.T) {
 	if err := g.uploads.reserve(maxStoredUploadBytes - 10); err != nil {
 		t.Fatal(err)
 	}
-	if code := serve(strings.NewReader(strings.Repeat("x", 11)), 11); code != http.StatusInsufficientStorage {
+	if code := serve(unreadBody{t}, 11); code != http.StatusInsufficientStorage {
 		t.Fatalf("announced size over the cap: %d", code)
 	}
 	if code := serve(strings.NewReader(strings.Repeat("x", 11)), -1); code != http.StatusInsufficientStorage {
