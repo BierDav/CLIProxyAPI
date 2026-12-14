@@ -52,11 +52,11 @@ func (m *Manager) resolveChannelPrefixedModel(auth *Auth, requestedModel string)
 }
 
 // rewriteModelForAuthChannel removes the account prefix like
-// rewriteModelForAuth. For an auth with a channel prefix it puts the channel
+// RewriteModelForAuth. For an auth with a channel prefix it puts the channel
 // prefix in its place, because "<account>/<rest>" is published for
 // "<channel>/<rest>" and must resolve through the same aliases.
 func (m *Manager) rewriteModelForAuthChannel(model string, auth *Auth) string {
-	rewritten := rewriteModelForAuth(model, auth)
+	rewritten := RewriteModelForAuth(model, auth)
 	if rewritten == model {
 		return rewritten
 	}
