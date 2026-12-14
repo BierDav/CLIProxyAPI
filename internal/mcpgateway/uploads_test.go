@@ -3,9 +3,11 @@ package mcpgateway
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,15 +144,16 @@ func TestUploadsExpireAndLimits(t *testing.T) {
 	if err = u.claim(token); err != errUnknownUpload {
 		t.Fatalf("second claim of one token: %v", err)
 	}
-	if err = u.reserve(4); err != nil {
+	stored := []byte("data")
+	if err = u.reserve(cap(stored)); err != nil {
 		t.Fatal(err)
 	}
-	ref, _ := u.store([]byte("data"), 4)
+	ref, _ := u.store(stored)
 	if data, ok := u.get(ref); !ok || string(data) != "data" {
 		t.Fatalf("get = %q %v", data, ok)
 	}
 
-	// The memory cap holds before a body is read: reservations count.
+	// The memory cap holds before a buffer grows: reservations count.
 	if err = u.reserve(maxStoredUploadBytes); err != errUploadFull {
 		t.Fatalf("over the memory cap: %v", err)
 	}
@@ -185,7 +188,7 @@ func TestUploadsExpansionCap(t *testing.T) {
 	if err := u.reserve(size); err != nil {
 		t.Fatal(err)
 	}
-	ref, _ := u.store(make([]byte, size), size)
+	ref, _ := u.store(make([]byte, size))
 	one := `"` + ref + `"`
 	if _, err := u.resolve(json.RawMessage(`{"a":` + one + `}`)); err != nil {
 		t.Fatalf("one ref: %v", err)
@@ -217,5 +220,129 @@ func TestUploadUpstreamNameIsReserved(t *testing.T) {
 	out, errs := normalizeSettings(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{httpUpstreamConfig("Gateway", "http://127.0.0.1:1")}}, nil)
 	if len(out.upstreams) != 0 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "reserved") {
 		t.Fatalf("upstreams %d, errs %v", len(out.upstreams), errs)
+	}
+}
+
+// stallingBody sends first, then blocks until stop is closed, like a client
+// whose connection hangs part-way through an upload.
+type stallingBody struct {
+	first   []byte
+	stalled chan struct{}
+	stop    chan struct{}
+}
+
+func (b *stallingBody) Read(p []byte) (int, error) {
+	if len(b.first) > 0 {
+		n := copy(p, b.first)
+		b.first = b.first[n:]
+		return n, nil
+	}
+	close(b.stalled)
+	<-b.stop
+	return 0, io.ErrUnexpectedEOF
+}
+
+// An upload that stalls part-way holds only the bytes it has sent, not the
+// size it announced, so it does not lock other uploads out of the memory cap.
+func TestStalledUploadHoldsOnlyReceivedBytes(t *testing.T) {
+	g := newGateway(config.MCPGatewayConfig{Enabled: true}, []string{"k"}, 5*time.Second)
+	t.Cleanup(g.Close)
+	token, _, err := g.uploads.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := &stallingBody{first: make([]byte, 1000), stalled: make(chan struct{}), stop: make(chan struct{})}
+	req := httptest.NewRequest(http.MethodPut, UploadPathPrefix+token, body)
+	req.ContentLength = maxUploadBytes
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		g.ServeUpload(rec, req)
+		close(done)
+	}()
+	unblock := sync.OnceFunc(func() { close(body.stop) })
+	t.Cleanup(func() {
+		unblock()
+		<-done
+	})
+	select {
+	case <-body.stalled:
+	case <-done:
+		t.Fatalf("the handler returned before the body stalled: %d %s", rec.Code, rec.Body)
+	}
+
+	g.uploads.mu.Lock()
+	used := g.uploads.used
+	g.uploads.mu.Unlock()
+	if used < 1000 || used > 2000 {
+		t.Fatalf("a stalled upload holds %d bytes for the 1000 it sent", used)
+	}
+	if err = g.uploads.reserve(maxStoredUploadBytes - used); err != nil {
+		t.Fatalf("the rest of the memory cap is not free: %v", err)
+	}
+	g.uploads.release(maxStoredUploadBytes - used)
+
+	unblock()
+	<-done
+	if rec.Code != http.StatusBadRequest || g.uploads.used != 0 {
+		t.Fatalf("broken upload: status %d, used %d", rec.Code, g.uploads.used)
+	}
+}
+
+// unreadBody fails the test if the handler reads it.
+type unreadBody struct{ t *testing.T }
+
+func (b unreadBody) Read([]byte) (int, error) {
+	b.t.Error("the body was read")
+	return 0, io.EOF
+}
+
+// An upload whose announced size does not fit is refused before its body is
+// read, and one that sends more than it may is refused without keeping bytes.
+func TestUploadSizeRefusals(t *testing.T) {
+	g := newGateway(config.MCPGatewayConfig{Enabled: true}, []string{"k"}, 5*time.Second)
+	t.Cleanup(g.Close)
+	serve := func(body io.Reader, length int64) int {
+		token, _, err := g.uploads.create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPut, UploadPathPrefix+token, body)
+		req.ContentLength = length
+		rec := httptest.NewRecorder()
+		g.ServeUpload(rec, req)
+		return rec.Code
+	}
+	if err := g.uploads.reserve(maxStoredUploadBytes - 512); err != nil {
+		t.Fatal(err)
+	}
+	if code := serve(unreadBody{t}, 513); code != http.StatusInsufficientStorage {
+		t.Fatalf("announced size over the cap: %d", code)
+	}
+	if code := serve(strings.NewReader(strings.Repeat("x", 513)), -1); code != http.StatusInsufficientStorage {
+		t.Fatalf("unannounced size over the cap: %d", code)
+	}
+	// A body that fits exactly is taken, with its announced size or without.
+	if code := serve(strings.NewReader(strings.Repeat("x", 511)), 511); code != http.StatusCreated {
+		t.Fatalf("exact fit: %d", code)
+	}
+	g.uploads.files = map[string]*storedUpload{}
+	g.uploads.used = maxStoredUploadBytes - 512
+	if code := serve(strings.NewReader(strings.Repeat("x", 10)), -1); code != http.StatusCreated {
+		t.Fatalf("small unannounced body: %d", code)
+	}
+	g.uploads.files = map[string]*storedUpload{}
+	g.uploads.used = 0
+	if code := serve(strings.NewReader(""), 0); code != http.StatusBadRequest {
+		t.Fatalf("empty body: %d", code)
+	}
+	if code := serve(strings.NewReader(""), -1); code != http.StatusBadRequest {
+		t.Fatalf("empty unannounced body: %d", code)
+	}
+	if code := serve(bytes.NewReader(make([]byte, maxUploadBytes+1)), -1); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("unannounced body over the size limit: %d", code)
+	}
+	if g.uploads.used != 0 {
+		t.Fatalf("used = %d after refused uploads", g.uploads.used)
 	}
 }

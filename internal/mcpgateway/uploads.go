@@ -67,8 +67,8 @@ type uploads struct {
 	mu      sync.Mutex
 	pending map[string]time.Time
 	files   map[string]*storedUpload
-	// used counts the bytes of stored files plus those reserved by uploads in
-	// progress, so the memory cap holds before a body is read.
+	// used counts the capacity of stored files' buffers and of those uploads
+	// in progress read into, so the memory cap holds before a buffer grows.
 	used int
 }
 
@@ -85,7 +85,7 @@ func (u *uploads) sweepLocked(now time.Time) {
 	}
 	for ref, f := range u.files {
 		if !now.Before(f.expires) {
-			u.used -= len(f.data)
+			u.used -= cap(f.data)
 			delete(u.files, ref)
 		}
 	}
@@ -127,7 +127,15 @@ func (u *uploads) claim(token string) error {
 	return nil
 }
 
-// reserve counts n bytes against the memory cap before a body is read.
+// fits reports whether n more bytes would stay under the memory cap. It
+// reserves nothing; it only refuses an announced size early.
+func (u *uploads) fits(n int) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.used+n <= maxStoredUploadBytes
+}
+
+// reserve counts n bytes against the memory cap before they are kept.
 func (u *uploads) reserve(n int) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -138,18 +146,57 @@ func (u *uploads) reserve(n int) error {
 	return nil
 }
 
-// release gives back a reservation of a failed upload.
+// release gives back the bytes a failed upload had reserved.
 func (u *uploads) release(n int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.used -= n
 }
 
-// store keeps data, whose upload had reserved bytes, and returns its ref.
-func (u *uploads) store(data []byte, reserved int) (string, time.Time) {
+// errUploadTooLarge reports a body longer than maxUploadBytes.
+var errUploadTooLarge = fmt.Errorf("the file is larger than %d bytes", maxUploadBytes)
+
+// read reads an upload body straight into the buffer it keeps, and reserves
+// each growth of that buffer before making it. An upload thus holds about the
+// bytes it has sent, never the size it announced: one that stalls part-way
+// blocks no memory it does not use, and the gateway needs no read timeout on
+// the open connection. limit is the announced size, or maxUploadBytes; the
+// buffer never grows past limit+1. On error nothing stays reserved.
+func (u *uploads) read(body io.Reader, limit int) (data []byte, err error) {
+	defer func() {
+		if err != nil {
+			u.release(cap(data))
+			data = nil
+		}
+	}()
+	for {
+		if len(data) == cap(data) {
+			// Room for one byte past the limit tells a body that is too large.
+			grow := min(max(cap(data)/2, 512), limit+1-cap(data))
+			if err = u.reserve(grow); err != nil {
+				return data, err
+			}
+			next := make([]byte, len(data), cap(data)+grow)
+			copy(next, data)
+			data = next
+		}
+		n, errRead := body.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		switch {
+		case len(data) > limit:
+			return data, errUploadTooLarge
+		case errRead == io.EOF:
+			return data, nil
+		case errRead != nil:
+			return data, errRead
+		}
+	}
+}
+
+// store keeps data, whose capacity read has reserved, and returns its ref.
+func (u *uploads) store(data []byte) (string, time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.used += len(data) - reserved
 	ref := uploadRefPrefix + randomToken(18)
 	expires := u.now().Add(uploadTTL)
 	u.files[ref] = &storedUpload{data: data, expires: expires}
@@ -241,30 +288,33 @@ func (g *Gateway) ServeUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("the file is larger than %d bytes; get a new upload URL for a smaller file", maxUploadBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
-	reserved := maxUploadBytes
+	// An announced size bounds the buffer, and one that cannot fit is refused
+	// before the body is read.
+	limit := maxUploadBytes
 	if r.ContentLength >= 0 {
-		reserved = int(r.ContentLength)
+		limit = int(r.ContentLength)
 	}
-	if err := g.uploads.reserve(reserved); err != nil {
+	if r.ContentLength >= 0 && !g.uploads.fits(limit+1) {
+		http.Error(w, errUploadFull.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
+		return
+	}
+	data, err := g.uploads.read(r.Body, limit)
+	switch {
+	case errors.Is(err, errUploadTooLarge):
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	case errors.Is(err, errUploadFull):
 		http.Error(w, err.Error()+"; then get a new upload URL", http.StatusInsufficientStorage)
 		return
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, int64(reserved)+1))
-	switch {
 	case err != nil:
-		g.uploads.release(reserved)
 		http.Error(w, "could not read the file", http.StatusBadRequest)
 		return
-	case len(data) > reserved:
-		g.uploads.release(reserved)
-		http.Error(w, fmt.Sprintf("the file is larger than %d bytes", maxUploadBytes), http.StatusRequestEntityTooLarge)
-		return
 	case len(data) == 0:
-		g.uploads.release(reserved)
+		g.uploads.release(cap(data))
 		http.Error(w, "the file is empty", http.StatusBadRequest)
 		return
 	}
-	ref, expires := g.uploads.store(data, reserved)
+	ref, expires := g.uploads.store(data)
 	sum := sha256.Sum256(data)
 	body, err := json.Marshal(map[string]any{
 		"ref":        ref,
