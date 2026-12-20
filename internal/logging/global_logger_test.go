@@ -55,6 +55,12 @@ func TestLogFormatterPrintsMediaForwardingFields(t *testing.T) {
 	entry.Data["call_id"] = "call-id"
 	entry.Data["peer"] = "remote"
 	entry.Data["state"] = "connected"
+	entry.Data["upstream_video"] = "recvonly rtpmap:102 H264/90000"
+	entry.Data["codec"] = "packetization-mode=1;profile-level-id=42e01f"
+	entry.Data["video_track"] = true
+	entry.Data["video_packets"] = uint64(12)
+	entry.Data["video_bytes"] = uint64(3400)
+	entry.Data["video_keyframe_requests"] = uint64(2)
 
 	formatted, errFormat := (&LogFormatter{}).Format(entry)
 	if errFormat != nil {
@@ -71,6 +77,12 @@ func TestLogFormatterPrintsMediaForwardingFields(t *testing.T) {
 		`call_id="call-id"`,
 		`peer="remote"`,
 		`state="connected"`,
+		`upstream_video="recvonly rtpmap:102 H264/90000"`,
+		`codec="packetization-mode=1;profile-level-id=42e01f"`,
+		`video_track=true`,
+		`video_packets=12`,
+		`video_bytes=3400`,
+		`video_keyframe_requests=2`,
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("formatted line %q missing %s", line, want)

@@ -344,7 +344,7 @@ func TestPionMediaRelayBridgesVideoAndKeyFrameRequests(t *testing.T) {
 			if errRead != nil {
 				return
 			}
-			if containsKeyFrameRequest(packets) {
+			if keyFrameRequests(packets) > 0 {
 				select {
 				case clientKeyFrameRequests <- struct{}{}:
 				default:
@@ -434,6 +434,28 @@ func TestPionMediaRelayBridgesVideoAndKeyFrameRequests(t *testing.T) {
 		t.Fatalf("write upstream PLI: %v", errWrite)
 	}
 	receiveKeyFrameRequest(t, clientKeyFrameRequests)
+
+	if got := answerVideoState(upstreamAnswer); !strings.HasPrefix(got, "recvonly ") || !strings.Contains(got, "H264/90000") {
+		t.Errorf("upstream answer video state = %q, want recvonly H.264", got)
+	}
+	fields := log.Fields{}
+	session.(*pionMediaSession).video.logFields(fields)
+	if fields["video_track"] != true || fields["video_packets"].(uint64) == 0 || fields["video_bytes"].(uint64) == 0 || fields["video_keyframe_requests"].(uint64) == 0 {
+		t.Errorf("video log fields = %v, want forwarded packets, bytes and an upstream keyframe request", fields)
+	}
+}
+
+func TestAnswerVideoState(t *testing.T) {
+	const head = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+	for name, testCase := range map[string]struct{ answer, want string }{
+		"rejected": {head + "m=video 0 UDP/TLS/RTP/SAVPF 102\r\n", "rejected"},
+		"accepted": {head + "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\na=rtpmap:102 H264/90000\r\n", "recvonly rtpmap:102 H264/90000"},
+		"missing":  {head + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", "missing"},
+	} {
+		if got := answerVideoState(testCase.answer); got != testCase.want {
+			t.Errorf("%s: answerVideoState = %q, want %q", name, got, testCase.want)
+		}
+	}
 }
 
 func TestPionMediaRelaySkipsNonBaselineH264(t *testing.T) {
