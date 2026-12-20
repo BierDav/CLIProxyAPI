@@ -152,7 +152,7 @@ func TestHandleDirectWebsocketAppliesClientSecretSession(t *testing.T) {
 	handler.sidebandAPIBaseURL = "ws" + strings.TrimPrefix(upstreamServer.URL, "http") + "/v1"
 	router := gin.New()
 	router.GET("/v1/realtime", func(c *gin.Context) {
-		c.Set(ClientSecretSessionContextKey, json.RawMessage(`{"type":"realtime","model":"gpt-live-1-codex","instructions":"help"}`))
+		c.Set(ClientSecretSessionContextKey, json.RawMessage(`{"type":"realtime","model":"`+defaultLiveModel+`","instructions":"help"}`))
 		c.Set(ClientSecretPrincipalContextKey, "sess_123")
 		c.Next()
 	}, handler.HandleRealtimeWebsocket)
