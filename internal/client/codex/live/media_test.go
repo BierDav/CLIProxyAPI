@@ -344,7 +344,7 @@ func TestPionMediaRelayBridgesVideoAndKeyFrameRequests(t *testing.T) {
 			if errRead != nil {
 				return
 			}
-			if containsKeyFrameRequest(packets) {
+			if keyFrameRequests(packets) > 0 {
 				select {
 				case clientKeyFrameRequests <- struct{}{}:
 				default:

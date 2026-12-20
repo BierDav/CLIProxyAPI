@@ -59,6 +59,7 @@ var logFieldOrder = []string{
 	"credential", "auth_id", "auth_index", "connection", "proxy_scheme", "remote_transport",
 	"operation", "upstream_host", "reused", "was_idle", "idle_time",
 	"media_session_id", "call_id", "peer", "state", "reason",
+	"upstream_video", "codec", "video_track", "video_packets", "video_bytes", "video_keyframe_requests",
 }
 
 var quotedLogFields = map[string]struct{}{
@@ -78,6 +79,8 @@ var quotedLogFields = map[string]struct{}{
 	"peer":             {},
 	"state":            {},
 	"reason":           {},
+	"upstream_video":   {},
+	"codec":            {},
 }
 
 var pluginPathFieldOrder = []string{"path", "active_path", "retired_path"}
