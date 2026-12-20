@@ -426,6 +426,11 @@ func (s *pionMediaSession) AcceptUpstreamAnswer(ctx context.Context, upstreamAns
 		return "", errors.New("Codex live media session unavailable")
 	}
 	answerToApply := upstreamAnswer
+	if s.video != nil {
+		fields := s.logFields("remote")
+		fields["upstream_video"] = answerVideoState(upstreamAnswer)
+		log.WithFields(fields).Info("codex live WebRTC upstream video answer")
+	}
 	if s.proxyDialer != nil {
 		rewrittenAnswer, tunnels, errProxy := prepareProxiedUpstreamAnswer(upstreamAnswer, s.localOffer, s.proxyDialer)
 		if errProxy != nil {
@@ -442,11 +447,6 @@ func (s *pionMediaSession) AcceptUpstreamAnswer(ctx context.Context, upstreamAns
 			return "", errClosed
 		}
 		answerToApply = rewrittenAnswer
-	}
-	if s.video != nil {
-		fields := s.logFields("remote")
-		fields["upstream_video"] = answerVideoState(upstreamAnswer)
-		log.WithFields(fields).Info("codex live WebRTC upstream video answer")
 	}
 	if errRemote := s.upstream.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeAnswer,
