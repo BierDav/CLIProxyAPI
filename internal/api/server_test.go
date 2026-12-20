@@ -806,7 +806,21 @@ func TestCodexLiveRoutesRequireAuthAndAreRegistered(t *testing.T) {
 		}
 	}
 
-	for _, path := range []string{"/v1/live/call-123", "/v1/realtime/calls/call-123", "/v1/realtime?call_id=call-123"} {
+	unauthorizedSession := httptest.NewRequest(http.MethodPost, "/v1/live/sessions", strings.NewReader(`{}`))
+	unauthorizedSessionRecorder := httptest.NewRecorder()
+	server.engine.ServeHTTP(unauthorizedSessionRecorder, unauthorizedSession)
+	if unauthorizedSessionRecorder.Code != http.StatusUnauthorized {
+		t.Fatalf("/v1/live/sessions unauthorized status = %d, want %d", unauthorizedSessionRecorder.Code, http.StatusUnauthorized)
+	}
+	invalidSession := httptest.NewRequest(http.MethodPost, "/v1/live/sessions", strings.NewReader(`{}`))
+	invalidSession.Header.Set("Authorization", "Bearer test-key")
+	invalidSessionRecorder := httptest.NewRecorder()
+	server.engine.ServeHTTP(invalidSessionRecorder, invalidSession)
+	if invalidSessionRecorder.Code != http.StatusBadRequest {
+		t.Fatalf("/v1/live/sessions invalid status = %d, want %d; body=%s", invalidSessionRecorder.Code, http.StatusBadRequest, invalidSessionRecorder.Body.String())
+	}
+
+	for _, path := range []string{"/v1/live/call-123", "/v1/live/sessions/call-123/attach", "/v1/realtime/calls/call-123", "/v1/realtime?call_id=call-123"} {
 		unauthorized := httptest.NewRequest(http.MethodGet, path, nil)
 		unauthorized.Header.Set("Upgrade", "websocket")
 		unauthorized.Header.Set("Connection", "Upgrade")
