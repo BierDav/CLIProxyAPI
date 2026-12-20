@@ -345,7 +345,7 @@ func TestHandlerRewritesLiveCallAndSchedulesOAuth(t *testing.T) {
 	req.Header.Set("Originator", "Codex Desktop")
 	req.Header.Set("Thread-Id", "thread-123")
 	req.Header.Set("Session-Id", "session-123")
-	req.Header.Set("OpenAI-Alpha", "quicksilver=v2")
+	req.Header.Set("OpenAI-Alpha", "quicksilver=v3")
 	req.Header.Set("X-Oai-Attestation", "attestation-token")
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, req)
@@ -385,7 +385,7 @@ func TestHandlerRewritesLiveCallAndSchedulesOAuth(t *testing.T) {
 		t.Fatalf("Chatgpt-Account-Id = %q, want account-123", got)
 	}
 	for header, want := range map[string]string{
-		"OpenAI-Alpha":      "quicksilver=v2",
+		"OpenAI-Alpha":      "quicksilver=v3",
 		"Originator":        "Codex Desktop",
 		"Session-Id":        "session-123",
 		"Thread-Id":         "thread-123",
