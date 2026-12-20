@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/pion/interceptor"
@@ -356,6 +357,11 @@ func (r *pionMediaRelay) NewSession(ctx context.Context, clientOffer string, rou
 			_ = session.Close()
 			return nil, "", errVideo
 		}
+		video.onFirstPacket = func(track *webrtc.TrackRemote) {
+			fields := session.logFields("local")
+			fields["codec"] = track.Codec().SDPFmtpLine
+			log.WithFields(fields).Info("codex live WebRTC video forwarding started")
+		}
 		session.video = video
 		log.WithFields(session.logFields("session")).Info("codex live WebRTC video relay negotiated")
 	}
@@ -363,7 +369,7 @@ func (r *pionMediaRelay) NewSession(ctx context.Context, clientOffer string, rou
 	downstream.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		switch {
 		case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus):
-			go relayRTP("downstream-to-upstream", track, toOpenAI, session.done)
+			go relayRTP("downstream-to-upstream", track, toOpenAI, session.done, nil)
 		case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH264):
 			session.video.relay(track)
 		}
@@ -372,7 +378,7 @@ func (r *pionMediaRelay) NewSession(ctx context.Context, clientOffer string, rou
 		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus) {
 			return
 		}
-		go relayRTP("upstream-to-downstream", track, toDesktop, session.done)
+		go relayRTP("upstream-to-downstream", track, toDesktop, session.done, nil)
 	})
 	downstream.OnDataChannel(func(channel *webrtc.DataChannel) {
 		if channel.Label() != realtimeDataChannelLabel {
@@ -446,6 +452,11 @@ func (s *pionMediaSession) AcceptUpstreamAnswer(ctx context.Context, upstreamAns
 			return "", errors.Join(errSetRemote, fmt.Errorf("close TCP candidate tunnels: %w", errClose))
 		}
 		return "", errSetRemote
+	}
+	if s.video != nil {
+		fields := s.logFields("remote")
+		fields["upstream_video"] = answerVideoState(answerToApply)
+		log.WithFields(fields).Info("codex live WebRTC upstream video answer")
 	}
 	gatherComplete := webrtc.GatheringCompletePromise(s.downstream)
 	answer, errAnswer := s.downstream.CreateAnswer(nil)
@@ -578,6 +589,7 @@ func (s *pionMediaSession) CloseWithReason(reason string) error {
 	s.closeOnce.Do(func() {
 		fields := s.logFields("session")
 		fields["reason"] = reason
+		s.video.logFields(fields)
 		log.WithFields(fields).Info("codex live WebRTC media session closing")
 		close(s.done)
 		if s.bridge != nil {
@@ -682,7 +694,9 @@ func (s *pionMediaSession) fail(reason string, err error) {
 	})
 }
 
-func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.TrackLocalStaticRTP, done <-chan struct{}) {
+// relayRTP copies RTP packets from source to destination until either side closes.
+// onWrite, when set, sees each packet after it was written.
+func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.TrackLocalStaticRTP, done <-chan struct{}, onWrite func(*rtp.Packet)) {
 	for {
 		packet, _, errRead := source.ReadRTP()
 		if errRead != nil {
@@ -698,6 +712,9 @@ func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.Track
 			}
 			return
 		}
+		if onWrite != nil {
+			onWrite(packet)
+		}
 	}
 }
 
@@ -711,6 +728,12 @@ type videoRelay struct {
 	mu         sync.Mutex
 	relaying   bool
 	sourceSSRC uint32
+
+	// Counters for the session close log, which shows whether video reached OpenAI.
+	packets              atomic.Uint64
+	bytes                atomic.Uint64
+	upstreamKeyFrameAsks atomic.Uint64
+	onFirstPacket        func(*webrtc.TrackRemote)
 }
 
 func newVideoRelay(downstream, upstream *webrtc.PeerConnection, done <-chan struct{}) (*videoRelay, error) {
@@ -744,7 +767,26 @@ func (v *videoRelay) relay(source *webrtc.TrackRemote) {
 	v.sourceSSRC = uint32(source.SSRC())
 	v.mu.Unlock()
 	v.requestKeyFrame()
-	go relayRTP("downstream-to-upstream-video", source, v.toOpenAI, v.done)
+	go relayRTP("downstream-to-upstream-video", source, v.toOpenAI, v.done, func(packet *rtp.Packet) {
+		if v.packets.Add(1) == 1 && v.onFirstPacket != nil {
+			v.onFirstPacket(source)
+		}
+		v.bytes.Add(uint64(len(packet.Payload)))
+	})
+}
+
+// logFields reports how much client video the relay forwarded to OpenAI.
+func (v *videoRelay) logFields(fields log.Fields) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	relaying := v.relaying
+	v.mu.Unlock()
+	fields["video_track"] = relaying
+	fields["video_packets"] = v.packets.Load()
+	fields["video_bytes"] = v.bytes.Load()
+	fields["video_keyframe_requests"] = v.upstreamKeyFrameAsks.Load()
 }
 
 func (v *videoRelay) requestKeyFrame() {
@@ -772,6 +814,7 @@ func (v *videoRelay) forwardKeyFrameRequests(sender *webrtc.RTPSender) {
 			return
 		}
 		if containsKeyFrameRequest(packets) {
+			v.upstreamKeyFrameAsks.Add(1)
 			v.requestKeyFrame()
 		}
 	}
@@ -825,6 +868,35 @@ func offerSendsH264Video(offer string) bool {
 		}
 	}
 	return false
+}
+
+// answerVideoState summarizes the video section of an SDP answer for logs: whether the
+// remote side rejected it, its direction, and the codecs it accepted.
+func answerVideoState(answer string) string {
+	parsed := &sdp.SessionDescription{}
+	if errUnmarshal := parsed.UnmarshalString(answer); errUnmarshal != nil {
+		return "unparsable answer"
+	}
+	for _, media := range parsed.MediaDescriptions {
+		if media == nil || media.MediaName.Media != "video" {
+			continue
+		}
+		if media.MediaName.Port.Value == 0 {
+			return "rejected"
+		}
+		direction := "sendrecv"
+		var codecs []string
+		for _, attribute := range media.Attributes {
+			switch attribute.Key {
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				direction = attribute.Key
+			case "rtpmap", "fmtp":
+				codecs = append(codecs, attribute.Key+":"+attribute.Value)
+			}
+		}
+		return direction + " " + strings.Join(codecs, " ")
+	}
+	return "missing"
 }
 
 // isConstrainedBaselineH264 reports whether an H.264 fmtp line matches the profile
