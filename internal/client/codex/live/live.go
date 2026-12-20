@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -29,7 +30,7 @@ import (
 
 const (
 	upstreamCallURL  = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
-	defaultLiveModel = "gpt-live-1-codex"
+	defaultLiveModel = "gpt-live-1.1-codex"
 	maxBodySize      = 16 << 20
 )
 
@@ -205,6 +206,16 @@ func (h *Handler) Close() {
 
 // Handle forwards a WebRTC SDP bootstrap request to the Codex realtime calls endpoint.
 func (h *Handler) Handle(c *gin.Context) {
+	h.handleCall(c, false)
+}
+
+// HandleLiveSession serves the Live API `POST /v1/live/sessions` shape, which GPT-Live-1.2
+// clients use, over the same Codex realtime calls pipeline.
+func (h *Handler) HandleLiveSession(c *gin.Context) {
+	h.handleCall(c, true)
+}
+
+func (h *Handler) handleCall(c *gin.Context, liveSessionAPI bool) {
 	if h == nil || h.authManager == nil {
 		writeLiveError(c, http.StatusServiceUnavailable, "Codex auth manager unavailable")
 		return
@@ -219,7 +230,16 @@ func (h *Handler) Handle(c *gin.Context) {
 		writeLiveError(c, status, errRead.Error())
 		return
 	}
-	upstreamBody, upstreamContentType, model, errPayload := prepareCallRequest(body, c.GetHeader("Content-Type"))
+	var upstreamBody []byte
+	var upstreamContentType, model string
+	var liveSessionConfig json.RawMessage
+	var errPayload error
+	if liveSessionAPI {
+		upstreamBody, model, liveSessionConfig, errPayload = prepareLiveSessionRequest(body)
+		upstreamContentType = "application/json"
+	} else {
+		upstreamBody, upstreamContentType, model, errPayload = prepareCallRequest(body, c.GetHeader("Content-Type"))
+	}
 	if errPayload == nil {
 		upstreamBody, upstreamContentType, model, errPayload = applyClientSecretCallSession(upstreamBody, upstreamContentType, model, clientSecretSession(c))
 	}
@@ -436,6 +456,22 @@ func (h *Handler) Handle(c *gin.Context) {
 		responseBodyToWrite = []byte(downstreamAnswer)
 		responseHeaders.Set("Content-Type", "application/sdp")
 	}
+	responseStatus := resp.StatusCode
+	if success && liveSessionAPI {
+		if callID == "" {
+			writeLiveError(c, http.StatusBadGateway, "Codex live response is missing a valid session ID")
+			return
+		}
+		encoded, errEncode := liveSessionResponse(liveSessionConfig, callID, responseBodyToWrite, responseHeaders.Get("Content-Type"))
+		if errEncode != nil {
+			writeLiveError(c, http.StatusBadGateway, errEncode.Error())
+			return
+		}
+		responseBodyToWrite = encoded
+		responseHeaders.Set("Content-Type", "application/json")
+		responseHeaders.Set("Location", "/v1/live/sessions/"+callID)
+		responseStatus = http.StatusCreated
+	}
 	var storedSession liveSession
 	sessionStored := false
 	if success && h.sessions != nil {
@@ -485,7 +521,7 @@ func (h *Handler) Handle(c *gin.Context) {
 		}
 	}
 	writeResponseHeaders(c.Writer.Header(), responseHeaders)
-	c.Status(resp.StatusCode)
+	c.Status(responseStatus)
 	if _, errWrite := c.Writer.Write(responseBodyToWrite); errWrite != nil {
 		if sessionStored {
 			h.sessions.complete(storedSession, "response_write_failed")
@@ -643,6 +679,69 @@ func rewriteCallRequestModel(body []byte, contentType, model string) ([]byte, st
 		return nil, "", fmt.Errorf("failed to encode Realtime call request: %w", errMarshal)
 	}
 	return encoded, upstreamModel, nil
+}
+
+// prepareLiveSessionRequest converts a Live API session request
+// ({"session":{...},"transport":{"type":"webrtc","sdp":"..."}}) into a Codex call request.
+func prepareLiveSessionRequest(body []byte) ([]byte, string, json.RawMessage, error) {
+	var request struct {
+		Session   json.RawMessage `json:"session"`
+		Transport *struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		} `json:"transport"`
+	}
+	if errUnmarshal := json.Unmarshal(body, &request); errUnmarshal != nil {
+		return nil, "", nil, errors.New("Live session request must be a JSON object")
+	}
+	if request.Transport == nil {
+		return nil, "", nil, errors.New("Live session request requires a transport object")
+	}
+	if transportType := strings.TrimSpace(request.Transport.Type); transportType != "" && !strings.EqualFold(transportType, "webrtc") {
+		return nil, "", nil, fmt.Errorf("Live session transport type %q is not supported by the Codex OAuth upstream", transportType)
+	}
+	if strings.TrimSpace(request.Transport.SDP) == "" {
+		return nil, "", nil, errors.New("Live session request requires transport.sdp")
+	}
+	session := bytes.TrimSpace(request.Session)
+	if len(session) == 0 || string(session) == "null" {
+		session = []byte("{}")
+	}
+	if session[0] != '{' || !json.Valid(session) {
+		return nil, "", nil, errors.New("Live session field must be a JSON object")
+	}
+	model := modelFromJSON(session)
+	if model == "" {
+		model = defaultLiveModel
+	}
+	encoded, errEncode := encodeCallRequest(request.Transport.SDP, session)
+	if errEncode != nil {
+		return nil, "", nil, errEncode
+	}
+	return encoded, model, append(json.RawMessage(nil), session...), nil
+}
+
+// liveSessionResponse builds the Live API session creation response from the Codex call
+// answer. The Codex call ID becomes the opaque session ID used by the attach sideband.
+func liveSessionResponse(session json.RawMessage, sessionID string, answerBody []byte, answerContentType string) ([]byte, error) {
+	answer, errSDP := callResponseSDP(answerBody, answerContentType)
+	if errSDP != nil {
+		return nil, errSDP
+	}
+	if len(session) == 0 {
+		session = json.RawMessage("{}")
+	}
+	doc := ojson.NewDocString(`{"session":{},"transport":{"type":"webrtc"}}`)
+	if errSet := doc.SetRawBytes("session", session); errSet != nil {
+		return nil, fmt.Errorf("encode Live session: %w", errSet)
+	}
+	if errSet := doc.Set("session.id", sessionID); errSet != nil {
+		return nil, fmt.Errorf("encode Live session ID: %w", errSet)
+	}
+	if errSet := doc.Set("transport.sdp", answer); errSet != nil {
+		return nil, fmt.Errorf("encode Live session answer: %w", errSet)
+	}
+	return doc.Bytes(), nil
 }
 
 func multipartCallRequest(body []byte, boundary string) ([]byte, string, string, error) {
@@ -845,7 +944,7 @@ func writeResponseHeaders(destination, source http.Header) {
 }
 
 func writeLiveError(c *gin.Context, status int, message string) {
-	if c != nil && c.Request != nil && c.Request.URL != nil && strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") {
+	if c != nil && c.Request != nil && c.Request.URL != nil && (strings.HasPrefix(c.Request.URL.Path, "/v1/realtime") || strings.HasPrefix(c.Request.URL.Path, "/v1/live/sessions")) {
 		errorType := "api_error"
 		if status >= http.StatusBadRequest && status < http.StatusInternalServerError {
 			errorType = "invalid_request_error"

@@ -239,7 +239,7 @@ func TestSidebandRejectsStandardPrincipalScopeMismatch(t *testing.T) {
 }
 
 func TestApplyClientSecretCallSession(t *testing.T) {
-	session := json.RawMessage(`{"type":"realtime","model":"gpt-live-1-codex","instructions":"help"}`)
+	session := json.RawMessage(`{"type":"realtime","model":"` + defaultLiveModel + `","instructions":"help"}`)
 	body, contentType, model, errApply := applyClientSecretCallSession([]byte("v=0\r\n"), "application/sdp", defaultLiveModel, session)
 	if errApply != nil {
 		t.Fatalf("applyClientSecretCallSession() error = %v", errApply)
@@ -258,5 +258,36 @@ func TestApplyClientSecretCallSession(t *testing.T) {
 	}
 	if payload.SDP != "v=0\r\n" || payload.Session.Instructions != "help" {
 		t.Fatalf("payload = %+v", payload)
+	}
+}
+
+func TestCodexRealtimeModelMapsLiveModels(t *testing.T) {
+	for input, want := range map[string]string{
+		"":                       defaultLiveModel,
+		"gpt-realtime":           defaultLiveModel,
+		"gpt-realtime-2.1":       defaultLiveModel,
+		"gpt-live-1.1":           "gpt-live-1.1-codex",
+		"gpt-live-1.2":           "gpt-live-1.2-codex",
+		" GPT-Live-1.2 ":         "gpt-live-1.2-codex",
+		"gpt-live-1.2-codex":     "gpt-live-1.2-codex",
+		"gpt-live-1-codex":       "gpt-live-1-codex",
+		"custom-live-model-slug": "custom-live-model-slug",
+	} {
+		if got := codexRealtimeModel(input); got != want {
+			t.Errorf("codexRealtimeModel(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestRewriteCallRequestModelMapsGPTLive12(t *testing.T) {
+	body, model, errRewrite := rewriteCallRequestModel([]byte(`{"sdp":"v=0","session":{"type":"realtime","model":"gpt-live-1.2"}}`), "application/json", "gpt-live-1.2")
+	if errRewrite != nil {
+		t.Fatalf("rewrite call request: %v", errRewrite)
+	}
+	if model != "gpt-live-1.2-codex" {
+		t.Fatalf("model = %q, want gpt-live-1.2-codex", model)
+	}
+	if !bytes.Contains(body, []byte(`"model":"gpt-live-1.2-codex"`)) {
+		t.Fatalf("upstream body did not carry the Codex slug: %s", body)
 	}
 }
