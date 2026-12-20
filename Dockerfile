@@ -42,7 +42,9 @@ RUN uv tool install --python 3.12 "workspace-mcp==${WORKSPACE_MCP_VERSION}" \
 FROM debian:bookworm AS moodle-mcp
 ARG MOODLE_MCP_COMMIT=1546a7009b0111c1a48ee5f736e89772ec08dd5c
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN git clone https://github.com/Faixiang/Moodle-MCP /src && cd /src && git checkout --detach "${MOODLE_MCP_COMMIT}" \
+# --no-checkout: upstream commits README.md with CRLF under eol=lf, so a checked-out
+# clone looks modified and the pinned checkout aborts.
+RUN git clone --no-checkout https://github.com/Faixiang/Moodle-MCP /src && cd /src && git checkout --detach "${MOODLE_MCP_COMMIT}" \
     && mkdir -p /opt/moodle-mcp && cp server.py LICENSE /opt/moodle-mcp/
 
 # ghome (github.com/piekstra/google-home-cli, 0.10.0), MIT: Google Home over the
