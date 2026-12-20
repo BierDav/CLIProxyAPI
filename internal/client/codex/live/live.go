@@ -31,6 +31,7 @@ import (
 const (
 	upstreamCallURL  = "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 	defaultLiveModel = "gpt-live-1.1-codex"
+	defaultLiveAlpha = "quicksilver=v2"
 	maxBodySize      = 16 << 20
 )
 
@@ -341,6 +342,11 @@ func (h *Handler) handleCall(c *gin.Context, liveSessionAPI bool) {
 	}
 
 	baseHeaders := protocolHeaders(c.Request.Header)
+	if baseHeaders.Get("OpenAI-Alpha") == "" {
+		// The AVAS call endpoint rejects requests without this header, and
+		// OpenAI Live API clients never send it.
+		baseHeaders.Set("OpenAI-Alpha", defaultLiveAlpha)
+	}
 	baseHeaders.Set("Content-Type", upstreamContentType)
 	performRequest := func(current *auth.Auth) (*http.Response, error) {
 		headers := baseHeaders.Clone()

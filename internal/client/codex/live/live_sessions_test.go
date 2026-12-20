@@ -98,6 +98,9 @@ func TestHandleLiveSessionRelaysMediaAndReturnsLiveShape(t *testing.T) {
 	if got := executor.request.URL.String(); got != upstreamCallURL {
 		t.Fatalf("upstream URL = %q, want %q", got, upstreamCallURL)
 	}
+	if got := executor.request.Header.Get("OpenAI-Alpha"); got != defaultLiveAlpha {
+		t.Fatalf("upstream OpenAI-Alpha = %q, want %q", got, defaultLiveAlpha)
+	}
 	stored, ok := handler.sessions.peek("call-123")
 	if !ok || stored.model != "gpt-live-1.2-codex" {
 		t.Fatalf("stored live session = %#v, ok=%t", stored, ok)
