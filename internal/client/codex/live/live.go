@@ -311,32 +311,44 @@ func (h *Handler) handleCall(c *gin.Context, liveSessionAPI bool) {
 		}()
 	}
 
-	if mediaRelay != nil {
-		clientOffer, errSDP := callRequestSDP(upstreamBody, upstreamContentType)
+	// The client's call request, before the relay's offer replaces its SDP:
+	// a retry on another credential opens its own relay session from it.
+	callBody, callContentType := upstreamBody, upstreamContentType
+	// openMedia relays the call's media for credential current; on an error
+	// it answers the client (status and message) and returns false.
+	openMedia := func(current *auth.Auth, currentIndex string) bool {
+		clientOffer, errSDP := callRequestSDP(callBody, callContentType)
 		if errSDP != nil {
 			writeLiveError(c, http.StatusBadRequest, errSDP.Error())
-			return
+			return false
 		}
 		var upstreamOffer string
 		mediaSession, upstreamOffer, errSDP = mediaRelay.NewSession(ctx, clientOffer, mediaSessionRoute{
-			proxyURL:   proxyURLForAuth(runtimeConfig, selected),
-			credential: mediaCredentialName(selected, selectedIndex),
-			authIndex:  selectedIndex,
+			proxyURL:   proxyURLForAuth(runtimeConfig, current),
+			credential: mediaCredentialName(current, currentIndex),
+			authIndex:  currentIndex,
 		})
 		if errSDP != nil {
+			mediaSession = nil
 			writeLiveError(c, clienterror.HTTPStatusFromErrorOr(errSDP, http.StatusBadGateway), errSDP.Error())
-			return
+			return false
 		}
+		upstreamBody, upstreamContentType, errSDP = replaceCallRequestSDP(callBody, callContentType, upstreamOffer)
+		if errSDP != nil {
+			writeLiveError(c, http.StatusBadRequest, errSDP.Error())
+			return false
+		}
+		return true
+	}
+	if mediaRelay != nil {
 		defer func() {
-			if !mediaRetained {
+			if !mediaRetained && mediaSession != nil {
 				if errClose := mediaSession.CloseWithReason("request_not_retained"); errClose != nil {
 					log.WithError(errClose).Debug("codex live media: close unretained session")
 				}
 			}
 		}()
-		upstreamBody, upstreamContentType, errSDP = replaceCallRequestSDP(upstreamBody, upstreamContentType, upstreamOffer)
-		if errSDP != nil {
-			writeLiveError(c, http.StatusBadRequest, errSDP.Error())
+		if !openMedia(selected, selectedIndex) {
 			return
 		}
 	}
@@ -378,6 +390,33 @@ func (h *Handler) handleCall(c *gin.Context, liveSessionAPI bool) {
 		return
 	}
 	resp, errRequest := performRequest(selected)
+	// A token OpenAI rejected (expired, or revoked early, as when the
+	// account's plan changes) is refreshed once; if that can't help, another
+	// credential takes the call: the rejected token is marked, so the
+	// selector skips it from now on. Home dispatch keeps its credentials.
+	if errRequest == nil && resp.StatusCode == http.StatusUnauthorized && selection == nil {
+		rejected, _ := readLimitedBody(resp.Body)
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(rejected))
+		if next := h.afterUnauthorized(ctx, selected, rejected, selectionOpts); next != nil {
+			nextIndex := next.EnsureIndex()
+			log.WithField("status", http.StatusUnauthorized).Infof("codex live: upstream rejected credential %s, retrying with %s", selectedIndex, nextIndex)
+			if mediaRelay != nil && (next.ID != selected.ID || proxyURLForAuth(runtimeConfig, next) != proxyURLForAuth(runtimeConfig, selected)) {
+				// The relay's session belongs to the rejected credential's route.
+				if errClose := mediaSession.CloseWithReason("credential_rejected"); errClose != nil {
+					log.WithError(errClose).Debug("codex live media: close rejected credential's session")
+				}
+				mediaSession = nil
+				if !openMedia(next, nextIndex) {
+					return
+				}
+			}
+			selected = next
+			selectedIndex = nextIndex
+			logging.SetGinCPATraceID(c, selectedIndex)
+			resp, errRequest = performRequest(selected)
+		}
+	}
 	if errRequest != nil {
 		if selection != nil {
 			selection.End("request_failed")
@@ -550,6 +589,21 @@ func mediaCredentialName(selected *auth.Auth, authIndex string) string {
 		}
 	}
 	return strings.TrimSpace(authIndex)
+}
+
+// afterUnauthorized is the credential to retry a call with after upstream
+// rejected failed's token (body: upstream's answer): failed refreshed, else
+// another Codex OAuth credential; nil when there is none.
+func (h *Handler) afterUnauthorized(ctx context.Context, failed *auth.Auth, body []byte, opts coreexecutor.Options) *auth.Auth {
+	unauthorized := &auth.Error{HTTPStatus: http.StatusUnauthorized, Message: string(body)}
+	if refreshed, ok := h.authManager.RefreshAfterUnauthorized(ctx, failed, unauthorized, false, opts.Headers); ok && refreshed != nil {
+		return refreshed
+	}
+	other, errSelect := h.authManager.SelectAuthByKind(ctx, "codex", "", auth.AuthKindOAuth, opts)
+	if errSelect != nil || other == nil || other.ID == failed.ID {
+		return nil
+	}
+	return other
 }
 
 func (h *Handler) selectOAuth(ctx context.Context, model string, opts coreexecutor.Options) (*auth.HomeDispatchSelection, *auth.Auth, error) {
