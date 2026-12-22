@@ -185,6 +185,39 @@ replica's memory, so a failover loses them and the agent uploads again.
 Request logging skips `/mcp/uploads/`, so file content and upload tokens
 never reach the request log. The `/mcp` calls carry only the ref.
 
+## Plugin servers
+
+Plugins can serve MCP servers too (fork patch "plugin-mcp"). Each server a
+plugin declares becomes an upstream of the same name, served in process: no
+`upstreams` entry, process or URL is needed. Prefixing, `keys` allowlists,
+tool caching and status work as for any other upstream. Configured upstreams
+and connectors win a name conflict; the plugin server is then skipped with a
+warning. The set follows the plugins: loading, reconfiguring or removing a
+plugin updates the gateway, and a reloaded plugin gets a fresh upstream
+session.
+
+The capability exists only in ABI 1, as a fork-only extension of the plugin
+contract:
+
+- `plugin.register` / `plugin.reconfigure` results declare the servers in
+  `capabilities.mcp_servers`, a list of `{"name", "title", "description"}`.
+  Names follow the upstream rules (letters, digits and `-`, at most 32
+  characters). The official host ignores the field.
+- `mcp.tools.list` receives `{"server", "host_callback_id"}` and returns
+  `{"tools": [<MCP Tool>, ...]}`. The gateway asks on every tool-list refresh,
+  so a plugin can change its tools at any time.
+- `mcp.tools.call` receives `{"server", "name", "arguments", "host_callback_id"}`
+  and returns `{"result": <MCP CallToolResult>}`. Tool failures belong in the
+  result with `isError`; an RPC error is shown to the client as a tool error
+  naming the plugin.
+
+`host_callback_id` lets the plugin make host callbacks (`host.http.do`,
+`host.auth.*`, ...) while it serves the call. The plugin SDK in
+[cliproxyapi-plugins](https://github.com/BierDav/cliproxyapi-plugins)
+(`framework/mcpserver`) bridges these methods to an ordinary go-sdk
+`mcp.Server`. The host side is `sdk/pluginapi/mcp.go`,
+`internal/pluginhost/rpc_mcp.go` and `internal/mcpgateway/plugins.go`.
+
 ## Connectors and the gateway page
 
 Besides hand-configured `upstreams`, the gateway has built-in connectors. Each

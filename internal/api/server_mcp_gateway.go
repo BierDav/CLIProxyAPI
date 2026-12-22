@@ -1,12 +1,16 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/mcpgateway"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 // The MCP gateway (fork patch "mcp-gateway") lives in internal/mcpgateway.
@@ -104,4 +108,42 @@ func ginPath(path string) string {
 // getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status.
 func (s *Server) getMCPGatewayStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, s.mcpGateway.Status())
+}
+
+// refreshPluginMCPServers hands the MCP servers of the active plugins to the
+// gateway (fork patch "plugin-mcp"). It runs whenever plugin routes are
+// rebuilt, which happens on every plugin load, reload and removal.
+func (s *Server) refreshPluginMCPServers() {
+	if s == nil || s.mcpGateway == nil {
+		return
+	}
+	var servers []mcpgateway.PluginServer
+	if s.pluginHost != nil {
+		for _, ps := range s.pluginHost.MCPServers() {
+			servers = append(servers, mcpgateway.PluginServer{
+				Name:        ps.Info.Name,
+				Title:       ps.Info.Title,
+				Description: ps.Info.Description,
+				PluginID:    ps.PluginID,
+				Revision:    ps.Revision,
+				Backend:     pluginMCPBackend{server: ps},
+			})
+		}
+	}
+	s.mcpGateway.SetPluginServers(servers)
+}
+
+// pluginMCPBackend adapts a plugin MCP server to the gateway.
+type pluginMCPBackend struct {
+	server pluginhost.PluginMCPServer
+}
+
+func (b pluginMCPBackend) ListTools(ctx context.Context) ([]json.RawMessage, error) {
+	resp, err := b.server.Server.ListMCPTools(ctx, pluginapi.MCPListToolsRequest{Server: b.server.Info.Name})
+	return resp.Tools, err
+}
+
+func (b pluginMCPBackend) CallTool(ctx context.Context, name string, arguments json.RawMessage) (json.RawMessage, error) {
+	resp, err := b.server.Server.CallMCPTool(ctx, pluginapi.MCPCallToolRequest{Server: b.server.Info.Name, Name: name, Arguments: arguments})
+	return resp.Result, err
 }

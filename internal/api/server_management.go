@@ -233,6 +233,7 @@ func (s *Server) managementAvailable(c *gin.Context) bool {
 }
 
 func (s *Server) refreshPluginManagementRoutes() {
+	s.refreshPluginMCPServers() // fork patch "plugin-mcp", server_mcp_gateway.go
 	if s == nil || s.pluginHost == nil || s.engine == nil {
 		return
 	}
