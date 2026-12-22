@@ -300,7 +300,7 @@ stderr is logged at debug level.
 
 ## Status
 
-`GET /v0/management/mcp-gateway/status` (management key required) returns:
+`GET /v8/management/mcp-gateway/status` (management key required; the deprecated `/v0/management` path still works) returns:
 
 ```json
 {

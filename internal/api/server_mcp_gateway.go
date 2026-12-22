@@ -77,7 +77,17 @@ func (s *Server) closeMCPGateway() {
 	}
 }
 
-// getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status.
+// registerMCPGatewayManagementRoutes serves the gateway status under
+// /v8/management/mcp-gateway/status (management key required).
+func (s *Server) registerMCPGatewayManagementRoutes() {
+	if s.mcpGateway == nil || s.mgmt == nil {
+		return
+	}
+	s.engine.GET("/v8/management/mcp-gateway/status", s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), s.getMCPGatewayStatus)
+}
+
+// getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status and its v8
+// twin.
 func (s *Server) getMCPGatewayStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, s.mcpGateway.Status())
 }

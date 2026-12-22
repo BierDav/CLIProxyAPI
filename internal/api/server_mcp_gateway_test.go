@@ -357,4 +357,13 @@ func TestMCPGatewayLinkingRoutesRemoved(t *testing.T) {
 			t.Fatalf("GET %s = %d, want 404", path, rec.Code)
 		}
 	}
+	// The status route stays: the dashboard's MCP page reads it.
+	req := httptest.NewRequest(http.MethodGet, "/v8/management/mcp-gateway/status", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer test-password")
+	rec := httptest.NewRecorder()
+	s.engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v8/management/mcp-gateway/status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
 }
