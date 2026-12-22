@@ -40,6 +40,11 @@ func (s *Server) setupMCPGatewayRoutes(cfg *config.Config) {
 	// Every method reaches the handler, so any request uses the URL up and a
 	// logged upload path is never usable.
 	s.engine.Any(mcpgateway.UploadPathPrefix+":token", s.mcpGatewayEnabled, upload)
+	// Download URLs work the same way, but stay valid for an hour, so the
+	// access log skips them (see mcpgateway/downloads.go).
+	s.engine.GET(mcpgateway.DownloadPathPrefix+":token", s.mcpGatewayEnabled, func(c *gin.Context) {
+		s.mcpGateway.ServeDownload(c.Writer, c.Request)
+	})
 }
 
 // mcpGatewayEnabled answers 404 before authentication when the gateway is off.

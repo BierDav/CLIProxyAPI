@@ -101,6 +101,8 @@ paths = [
   "internal/config/mcp_gateway*.go",
   "internal/config/parse.go",
   "internal/api/handlers/management/config_v8*.go",
+  "internal/api/middleware/request_logging*.go",
+  "internal/logging/gin_logger*.go",
   "config.example.yaml",
   "docs/mcp-gateway.md",
   "go.mod",

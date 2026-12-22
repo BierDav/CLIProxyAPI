@@ -418,7 +418,8 @@ func requestBase(publicURL string, r *http.Request) string {
 		return base
 	}
 	scheme := "http"
-	if r.TLS != nil {
+	// The server's connection wrapper sets an empty TLS state on plain HTTP.
+	if r.TLS != nil && r.TLS.HandshakeComplete {
 		scheme = "https"
 	}
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {

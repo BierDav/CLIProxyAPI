@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -159,6 +160,16 @@ func TestMCPGatewayRouteAuthReloadAndStatus(t *testing.T) {
 		t.Fatalf("unknown upload token: %v %v", errUpload, uploadResp)
 	}
 	_ = uploadResp.Body.Close()
+
+	// The download route is public too: an unknown token is 404, not 401.
+	downloadResp, errDownload := http.Get(proxy.URL + "/mcp/downloads/guessed")
+	if errDownload != nil || downloadResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown download token: %v %v", errDownload, downloadResp)
+	}
+	if text, _ := io.ReadAll(downloadResp.Body); !strings.Contains(string(text), "download URL") {
+		t.Fatalf("unknown download token: %q", text)
+	}
+	_ = downloadResp.Body.Close()
 
 	req := httptest.NewRequest(http.MethodGet, "/v0/management/mcp-gateway/status", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
