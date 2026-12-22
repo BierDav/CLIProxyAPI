@@ -123,6 +123,11 @@ func TestGatewayDownloadsEndToEnd(t *testing.T) {
 		t.Fatalf("resume: %d %q %v %v", resp.StatusCode, body, resp.Header, err)
 	}
 
+	resp, body, err = getFile(t, link, "bytes=50-")
+	if err != nil || resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || resp.Header.Get("Content-Range") != "bytes */10" || resp.Header.Get("Content-Disposition") != "" {
+		t.Fatalf("range past the end: %d %q %v %v", resp.StatusCode, body, resp.Header, err)
+	}
+
 	g.downloads.now = func() time.Time { return time.Now().Add(downloadTTL) }
 	if resp, _, _ = getFile(t, link, ""); resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expired link: %d", resp.StatusCode)
@@ -230,5 +235,26 @@ func TestRequestBaseIgnoresEmptyTLSState(t *testing.T) {
 	r.TLS.HandshakeComplete = true
 	if got := requestBase("", r); got != "https://proxy.example" {
 		t.Errorf("TLS: %q", got)
+	}
+}
+
+// The plugin's headers stay with the origin the plugin named.
+func TestGatewayDownloadRedirects(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		_, _ = io.WriteString(w, "book")
+	}))
+	defer other.Close()
+	// Same host, other port: Go alone would keep the cookie.
+	source := httptest.NewServer(http.RedirectHandler(other.URL+"/file", http.StatusFound))
+	defer source.Close()
+	_, res := startDownloadGateway(t, downloadResult(`{"url":"`+source.URL+`","headers":{"Cookie":"secret","X-Token":"secret","User-Agent":"reader"}}`, false))
+	if _, body, err := getFile(t, downloadURL(t, res), ""); err != nil || body != "book" {
+		t.Fatalf("download: %q %v", body, err)
+	}
+	got := <-seen
+	if got.Get("Cookie") != "" || got.Get("X-Token") != "" || got.Get("Referer") != "" || got.Get("User-Agent") != "reader" {
+		t.Fatalf("headers after the redirect = %v", got)
 	}
 }
