@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	log "github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 // forkSharedRoots are fork-only root sections that keep their place in both the
@@ -33,16 +34,52 @@ type MCPGatewayConfig struct {
 	// configurations. The built-in connectors moved to plugins
 	// (github.com/BierDav/cliproxyapi-plugins); the section is kept so those
 	// files still load and save unchanged, and only its public-url is read.
-	// It is a plain map so the v8 layout check treats it as opaque, and it is
-	// never served as JSON because it may hold account credentials.
-	LegacyConnectors map[string]any `yaml:"connectors,omitempty" json:"-"`
+	// It is never served as JSON because it may hold account credentials.
+	LegacyConnectors MCPGatewayLegacyConnectors `yaml:"connectors,omitempty" json:"-"`
+}
+
+// MCPGatewayLegacyConnectors keeps the connectors section as its original YAML
+// subtree, so a save writes every value back unchanged (an unquoted "001234"
+// stays a string instead of becoming 668). It has no YAML fields, so the v8
+// layout check treats the section as opaque.
+type MCPGatewayLegacyConnectors struct {
+	Raw yaml.Node `yaml:"-" json:"-"`
+}
+
+// UnmarshalYAML keeps a copy of the section.
+func (c *MCPGatewayLegacyConnectors) UnmarshalYAML(value *yaml.Node) error {
+	c.Raw = *deepCopyNode(value)
+	return nil
+}
+
+// MarshalYAML writes the section back as it was read.
+func (c MCPGatewayLegacyConnectors) MarshalYAML() (any, error) {
+	return deepCopyNode(&c.Raw), nil
+}
+
+// IsZero reports whether the configuration had no connectors section.
+func (c MCPGatewayLegacyConnectors) IsZero() bool {
+	return c.Raw.Kind == 0
+}
+
+// entries returns the key and value nodes of the section.
+func (c *MCPGatewayLegacyConnectors) entries() []*yaml.Node {
+	if c.Raw.Kind != yaml.MappingNode {
+		return nil
+	}
+	return c.Raw.Content
 }
 
 // legacyConnectorPublicURL returns connectors.public-url from an older
 // configuration.
 func (c *MCPGatewayConfig) legacyConnectorPublicURL() string {
-	value, _ := c.LegacyConnectors["public-url"].(string)
-	return strings.TrimSpace(value)
+	entries := c.LegacyConnectors.entries()
+	for i := 0; i+1 < len(entries); i += 2 {
+		if entries[i].Value == "public-url" && entries[i+1].Kind == yaml.ScalarNode && entries[i+1].ShortTag() == "!!str" {
+			return strings.TrimSpace(entries[i+1].Value)
+		}
+	}
+	return ""
 }
 
 // EffectivePublicURL returns public-url, falling back to the deprecated
@@ -60,11 +97,9 @@ var legacyConnectorSettings = map[string]bool{"public-url": true, "state-dir": t
 // WarnLegacyMCPGateway logs, once per load, that the connectors section is
 // ignored and that connectors.public-url moved.
 func (c *MCPGatewayConfig) WarnLegacyMCPGateway() {
-	if len(c.LegacyConnectors) == 0 {
-		return
-	}
-	for key := range c.LegacyConnectors {
-		if !legacyConnectorSettings[key] {
+	entries := c.LegacyConnectors.entries()
+	for i := 0; i+1 < len(entries); i += 2 {
+		if !legacyConnectorSettings[entries[i].Value] {
 			log.Warn("mcp-gateway.connectors is ignored: the built-in Google, mail, Matrix, Moodle and Google Home connectors moved to plugins (github.com/BierDav/cliproxyapi-plugins); install those plugins, link the accounts there and remove this section")
 			break
 		}
