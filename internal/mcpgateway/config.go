@@ -17,6 +17,8 @@ const (
 	transportStreamableHTTP = "streamable-http"
 	transportSSE            = "sse"
 	transportStdio          = "stdio"
+	// transportNative is an in-process server, used for plugin servers.
+	transportNative = "native"
 
 	defaultToolCacheTTL = 5 * time.Minute
 )
@@ -40,16 +42,10 @@ type upstreamSpec struct {
 	// clients: header values, env values and URL credentials.
 	secrets []string
 	// fingerprint covers inputs that are not part of the fields above, such
-	// as a connector's generated files; a change reconnects the upstream.
+	// as a plugin server's revision; a change reconnects the upstream.
 	fingerprint string
-	// prepare, if set, runs before every start of a stdio server, for
-	// example to write the credential files a connector generates.
-	prepare func() error
 	// native builds the in-process server of a "native" upstream.
 	native func() *mcp.Server
-	// fixedArgs are arguments the gateway fills in on every call and hides
-	// from the exposed input schemas (see fixedargs.go).
-	fixedArgs map[string]string
 }
 
 // settings is the validated gateway configuration.
@@ -200,7 +196,7 @@ func normalizeUpstream(raw config.MCPGatewayUpstream) (upstreamSpec, error) {
 // so that one bad entry does not take the others down.
 func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settings, []error) {
 	var errs []error
-	out := settings{enabled: cfg.Enabled, clientKeys: make(map[string]bool, len(clientKeys)), publicURL: cfg.Connectors.PublicURL}
+	out := settings{enabled: cfg.Enabled, clientKeys: make(map[string]bool, len(clientKeys)), publicURL: cfg.EffectivePublicURL()}
 	for _, key := range clientKeys {
 		if key = strings.TrimSpace(key); key != "" {
 			out.clientKeys[key] = true
@@ -226,9 +222,7 @@ func normalizeSettings(cfg config.MCPGatewayConfig, clientKeys []string) (settin
 		}
 		specs = append(specs, spec)
 	}
-	connectors, connectorErrs := connectorSpecs(cfg.Connectors)
-	errs = append(errs, connectorErrs...)
-	for _, spec := range append(specs, connectors...) {
+	for _, spec := range specs {
 		folded := strings.ToLower(spec.Name)
 		if folded == uploadUpstream {
 			errs = append(errs, fmt.Errorf("upstream name %q is reserved for the gateway's own tools", spec.Name))
