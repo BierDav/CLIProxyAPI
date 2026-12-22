@@ -367,3 +367,22 @@ func TestMCPGatewayLinkingRoutesRemoved(t *testing.T) {
 		t.Fatalf("GET /v8/management/mcp-gateway/status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 }
+
+// The gateway status names upstreams and their errors, so neither route lets
+// a browser or proxy cache it.
+func TestMCPGatewayStatusNoStore(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-password")
+	cfg := &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []string{"test-key"}}}
+	s := newTestServerWithConfig(t, cfg)
+	t.Cleanup(s.closeMCPGateway)
+	for _, path := range []string{"/v0/management/mcp-gateway/status", "/v8/management/mcp-gateway/status"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Authorization", "Bearer test-password")
+		rec := httptest.NewRecorder()
+		s.engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("GET %s = %d, Cache-Control %q, want 200 and no-store", path, rec.Code, rec.Header().Get("Cache-Control"))
+		}
+	}
+}
