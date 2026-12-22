@@ -7,6 +7,8 @@ package mcpgateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -38,7 +40,7 @@ type PluginServer struct {
 }
 
 // SetPluginServers replaces the plugin servers and reapplies the last
-// configuration. Configured upstreams and connectors win name conflicts.
+// configuration. Configured upstreams win name conflicts.
 func (g *Gateway) SetPluginServers(servers []PluginServer) {
 	if g == nil {
 		return
@@ -78,6 +80,17 @@ func appendPluginSpecs(next *settings, servers []PluginServer) {
 			native:      func() *mcp.Server { return newPluginMCPServer(server) },
 		})
 	}
+}
+
+// fingerprint hashes the identity of a plugin server, so a change to it
+// reconnects the upstream.
+func fingerprint(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // newPluginMCPServer returns an in-process MCP server that answers
