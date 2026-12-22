@@ -213,7 +213,7 @@ complete. At most 1024 links are live. They are in the active replica's
 memory: after a failover the agent calls the tool again. The request and access
 logs skip `/mcp/downloads/`; full request logging still records the `/mcp`
 response that hands out the URL, like every other tool result. The plugin's
-`headers` never follow a redirect to another origin. Only plugins can do this; the entry has no effect
+`headers`, except `User-Agent`, never follow a redirect to another origin. Only plugins can do this; the entry has no effect
 in the result of a configured upstream.
 
 ## Plugin servers
