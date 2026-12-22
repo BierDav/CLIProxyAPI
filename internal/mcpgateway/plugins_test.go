@@ -6,7 +6,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -74,6 +76,31 @@ func TestPluginServerToolsAreExposedAndCalled(t *testing.T) {
 	}
 	if got, _ := backend.lastArgs.Load().(string); !strings.Contains(got, `"dune"`) {
 		t.Fatalf("plugin got arguments %q", got)
+	}
+}
+
+// Upload refs may expand to maxExpandedBytes in one call, above the 16 MiB
+// message limit of the SDK's in-memory transport.
+func TestPluginServerLargeArguments(t *testing.T) {
+	backend := newFakePluginBackend(`{"name":"submit","inputSchema":{"type":"object"}}`)
+	g, cs := pluginGatewaySession(t, []PluginServer{{Name: "moodle", PluginID: "moodle", Revision: "1", Backend: backend}})
+	size := maxUploadBytes / 2
+	if err := g.uploads.reserve(size); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := g.uploads.store(make([]byte, size))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "moodle__submit", Arguments: map[string]any{"file": ref}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("result = %+v", res)
+	}
+	if got, _ := backend.lastArgs.Load().(string); len(got) < base64.StdEncoding.EncodedLen(size) {
+		t.Fatalf("plugin got %d bytes of arguments", len(got))
 	}
 }
 
