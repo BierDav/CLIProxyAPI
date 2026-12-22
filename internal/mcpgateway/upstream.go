@@ -696,7 +696,7 @@ func (u *upstream) newClientTransport(procCtx context.Context) (mcp.Transport, e
 		}
 		return &mcp.SSEClientTransport{Endpoint: spec.URL, HTTPClient: client}, nil
 	case transportNative:
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		serverTransport, clientTransport := nativeTransports()
 		if _, errServe := spec.native().Connect(procCtx, serverTransport, nil); errServe != nil {
 			return nil, fmt.Errorf("start native server: %w", errServe)
 		}
@@ -714,6 +714,19 @@ func (u *upstream) newClientTransport(procCtx context.Context) (mcp.Transport, e
 	default:
 		return nil, fmt.Errorf("unknown transport %q", spec.Transport)
 	}
+}
+
+// maxNativeMessageBytes caps one message to or from an in-process server. It
+// leaves room for maxExpandedBytes of base64 plus the rest of the call.
+const maxNativeMessageBytes = 2 * maxExpandedBytes
+
+// nativeTransports connects a client and a server in memory, like
+// mcp.NewInMemoryTransports, whose 16 MiB message limit is below what the
+// upload refs of one call may expand to.
+func nativeTransports() (server, client mcp.Transport) {
+	serverConn, clientConn := net.Pipe()
+	return &mcp.IOTransport{Reader: serverConn, Writer: serverConn, MaxLineLength: maxNativeMessageBytes},
+		&mcp.IOTransport{Reader: clientConn, Writer: clientConn, MaxLineLength: maxNativeMessageBytes}
 }
 
 // newHTTPClient returns a client that only talks to the configured origin.
