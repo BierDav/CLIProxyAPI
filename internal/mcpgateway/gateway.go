@@ -94,6 +94,15 @@ type Gateway struct {
 	refreshSem     chan struct{}
 	handler        http.Handler
 	uploads        *uploads
+
+	// applyMu serializes Apply and SetPluginServers, so reapplying the last
+	// configuration for new plugin servers never overwrites a newer one.
+	applyMu sync.Mutex
+	// lastConfig and lastClientKeys are the configuration of the last Apply,
+	// reapplied when the plugin servers change (plugins.go).
+	lastConfig     config.MCPGatewayConfig
+	lastClientKeys []string
+	pluginServers  []PluginServer
 }
 
 // New returns a gateway configured from cfg. clientKeys are the config API
@@ -130,6 +139,13 @@ func (g *Gateway) Apply(cfg config.MCPGatewayConfig, clientKeys []string) {
 	if g == nil {
 		return
 	}
+	g.applyMu.Lock()
+	defer g.applyMu.Unlock()
+	g.applyLocked(cfg, clientKeys)
+}
+
+// applyLocked is Apply; callers hold g.applyMu.
+func (g *Gateway) applyLocked(cfg config.MCPGatewayConfig, clientKeys []string) {
 	next, errs := normalizeSettings(cfg, clientKeys)
 	for _, errSetting := range errs {
 		log.WithField("component", "mcp-gateway").Warnf("mcp gateway: ignoring invalid configuration: %v", errSetting)
@@ -142,6 +158,10 @@ func (g *Gateway) Apply(cfg config.MCPGatewayConfig, clientKeys []string) {
 	if g.closed {
 		g.mu.Unlock()
 		return
+	}
+	g.lastConfig, g.lastClientKeys = cfg, append([]string(nil), clientKeys...)
+	if next.enabled {
+		appendPluginSpecs(&next, g.pluginServers)
 	}
 	// Connections are shared across generations; filters and timeouts are
 	// not, so a request still on the old generation keeps the old ones.

@@ -211,6 +211,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
 		}
 	}
+	if schemaVersion >= pluginabi.SchemaVersionSessionBindingRestore && resp.Capabilities.SessionBindingRestorer {
+		plugin.Capabilities.SessionBindingRestorer = adapter
+	}
 	if resp.Capabilities.ModelRouter {
 		plugin.Capabilities.ModelRouter = adapter
 	}
@@ -292,6 +295,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.ManagementAPI {
 		plugin.Capabilities.ManagementAPI = adapter
 	}
+	if servers := validMCPServers(id, resp.mcp.Capabilities.MCPServers); len(servers) > 0 {
+		plugin.Capabilities.MCPServer = rpcMCPServer{rpcPluginAdapter: adapter, servers: servers}
+	}
 	if resp.Capabilities.QuotaProvider {
 		if errContext := ctx.Err(); errContext != nil {
 			return pluginapi.Plugin{}, true, errContext
@@ -310,6 +316,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 
 func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, method string, request rpcLifecycleRequest) (rpcRegistration, bool, error) {
 	var zero rpcRegistration
+	if b, ok := asBinary(client); ok {
+		return callBinary[rpcRegistration](ctx, b, method, request)
+	}
 	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
 	if errMarshal != nil {
 		return zero, false, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
@@ -329,11 +338,16 @@ func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, m
 		}
 		return zero, true, fmt.Errorf("decode plugin result %s: %w", method, errDecode)
 	}
+	out.mcp = decodeMCPRegistration(envelope.Result)
 	return out, true, nil
 }
 
 func callPlugin[T any](ctx context.Context, client pluginClient, method string, request any) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, request)
+		return v, err
+	}
 	rawRequest, errMarshal := json.Marshal(sanitizePluginRequest(request))
 	if errMarshal != nil {
 		return zero, fmt.Errorf("marshal plugin request %s: %w", method, errMarshal)
@@ -343,6 +357,10 @@ func callPlugin[T any](ctx context.Context, client pluginClient, method string, 
 
 func callPluginRaw[T any](ctx context.Context, client pluginClient, method string, rawRequest []byte) (T, error) {
 	var zero T
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[T](ctx, b, method, rpcPatchInput{Body: rawRequest})
+		return v, err
+	}
 	rawResp, errCall := client.Call(ctx, method, rawRequest)
 	if errCall != nil {
 		return zero, errCall
@@ -928,6 +946,29 @@ func (a *rpcPluginAdapter) ObserveSessionBindingOutcome(ctx context.Context, eve
 		return nil
 	}
 	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingOutcome, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) LookupSessionBindingRestore(ctx context.Context, req pluginapi.SessionBindingRestoreLookupRequest) (pluginapi.SessionBindingRestoreLookupResponse, error) {
+	if a == nil || a.client == nil {
+		return pluginapi.SessionBindingRestoreLookupResponse{}, nil
+	}
+	return callPlugin[pluginapi.SessionBindingRestoreLookupResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreLookup, req)
+}
+
+func (a *rpcPluginAdapter) ObserveSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreEvent, event)
+	return errCall
+}
+
+func (a *rpcPluginAdapter) ReleaseSessionBindingRestore(ctx context.Context, event pluginapi.SessionBindingRestoreReleaseEvent) error {
+	if a == nil || a.client == nil {
+		return nil
+	}
+	_, errCall := callPlugin[rpcEmptyResponse](ctx, a.client, pluginabi.MethodSessionBindingRestoreRelease, event)
 	return errCall
 }
 

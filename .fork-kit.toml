@@ -107,3 +107,22 @@ paths = [
   "go.sum",
 ]
 tests = ["go test ./internal/mcpgateway/... ./internal/config/... && go test ./internal/api/ -run MCPGateway"]
+
+[[patch]]
+id = "plugin-mcp"
+summary = "Let ABI 1 plugins serve MCP servers through the MCP gateway (capabilities.mcp_servers, mcp.tools.list, mcp.tools.call)"
+paths = [
+  "sdk/pluginapi/mcp.go",
+  "sdk/pluginapi/types.go",
+  "sdk/pluginabi/mcp.go",
+  "internal/pluginhost/rpc_mcp*.go",
+  "internal/pluginhost/rpc_client.go",
+  "internal/pluginhost/rpc_schema.go",
+  "internal/pluginhost/host.go",
+  "internal/mcpgateway/plugins*.go",
+  "internal/mcpgateway/gateway.go",
+  "internal/api/server_mcp_gateway.go",
+  "internal/api/server_management.go",
+  "docs/mcp-gateway.md",
+]
+tests = ["go test ./internal/pluginhost/ -run 'MCP|Parity' && go test ./internal/mcpgateway/ -run Plugin"]
