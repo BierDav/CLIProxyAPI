@@ -704,9 +704,12 @@ func TestManagementV8RequestsAreNotLogged(t *testing.T) {
 	}
 }
 
-func TestMCPUploadsAreNotLogged(t *testing.T) {
+func TestMCPUploadsAndDownloadsAreNotLogged(t *testing.T) {
 	if shouldLogRequest("/mcp/uploads/token") {
 		t.Error("an MCP gateway upload would be logged")
+	}
+	if shouldLogRequest("/mcp/downloads/token") {
+		t.Error("an MCP gateway download would be logged")
 	}
 	if !shouldLogRequest("/mcp") {
 		t.Error("/mcp is no longer logged")

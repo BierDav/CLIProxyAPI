@@ -93,7 +93,7 @@ mcp-gateway:
 | `upstreams[].timeout` | Limit for one tool call (Go duration). Empty means no limit. |
 | `upstreams[].inference-egress` | Mark direct HTTP dials to this upstream as inference traffic for the HA drain fence. Default `false`. |
 | `keys[].api-key`, `keys[].upstreams` | Restrict a client key to these upstreams. A key without an entry sees every upstream; an entry with an empty list sees none. |
-| `public-url` | External base URL of the proxy, used for upload URLs. Empty uses the request's origin (honoring `X-Forwarded-Proto` and `X-Forwarded-Host`). The old location `connectors.public-url` still works but is deprecated. |
+| `public-url` | External base URL of the proxy, used for upload and download URLs. Empty uses the request's origin (honoring `X-Forwarded-Proto` and `X-Forwarded-Host`). The old location `connectors.public-url` still works but is deprecated. |
 
 Values in `url`, `headers` and `env` may reference environment variables as
 `${NAME}`; a bare `$` is kept literally. Keep upstream tokens in the environment
@@ -185,6 +185,36 @@ name `gateway` is reserved for these tools. Uploads live in the active
 replica's memory, so a failover loses them and the agent uploads again.
 Request logging skips `/mcp/uploads/`, so file content and upload tokens
 never reach the request log. The `/mcp` calls carry only the ref.
+
+### File downloads (plugin servers)
+
+A plugin tool can hand the agent a file of any size without returning its
+bytes. It names where the file is, and the gateway gives the agent a URL that
+streams it. Nothing is stored or buffered whole.
+
+1. The plugin puts the source in the result's `_meta` and writes
+   `cliproxy-download-url` wherever the URL belongs in the content or
+   `structuredContent`:
+   `"_meta": {"cliproxy/download": {"url", "headers", "filename", "media_type"}}`.
+   Only `url` (http or https) is required; `headers` go to the source with the
+   request. One file per result.
+2. The gateway removes that `_meta` entry, so the agent never sees the source
+   or its credentials, and replaces the placeholder with
+   `<public-url>/mcp/downloads/<token>`.
+3. The agent fetches it from its shell, for example
+   `curl --fail -sS --output book.pdf '<download_url>'`. No API key is needed:
+   the 256-bit token is the credential and expires after an hour. The URL works
+   more than once and passes `Range` on, so an interrupted download can resume.
+
+If the source answers with an error, or with a web page or JSON where the
+plugin announced another `media_type`, the URL answers `502` with the reason. A
+source that fails halfway breaks the connection, so a partial file never looks
+complete. At most 1024 links are live. They are in the active replica's
+memory: after a failover the agent calls the tool again. The request and access
+logs skip `/mcp/downloads/`; full request logging still records the `/mcp`
+response that hands out the URL, like every other tool result. The plugin's
+`headers`, except `User-Agent`, never follow a redirect to another origin. Only plugins can do this; the entry has no effect
+in the result of a configured upstream.
 
 ## Plugin servers
 

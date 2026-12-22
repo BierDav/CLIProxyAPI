@@ -93,6 +93,7 @@ type Gateway struct {
 	refreshSem     chan struct{}
 	handler        http.Handler
 	uploads        *uploads
+	downloads      *downloads
 
 	// applyMu serializes Apply and SetPluginServers, so reapplying the last
 	// configuration for new plugin servers never overwrites a newer one.
@@ -116,6 +117,7 @@ func newGateway(cfg config.MCPGatewayConfig, clientKeys []string, connectTimeout
 		connectTimeout: connectTimeout,
 		refreshSem:     make(chan struct{}, maxBackgroundRefreshes),
 		uploads:        newUploads(),
+		downloads:      newDownloads(),
 	}
 	g.handler = mcp.NewStreamableHTTPHandler(g.serverFor, &mcp.StreamableHTTPOptions{
 		Stateless: true,
@@ -286,8 +288,10 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 				// Expand refs only for calls the key may make; callTool
 				// rejects the others.
 				params := *call.Params
+				fromPlugin := false
 				if upstreamName, _ := splitToolName(params.Name); upstreamName != "" {
-					if _, allowed := gen.lookupUpstream(principal, upstreamName); allowed {
+					if e, allowed := gen.lookupUpstream(principal, upstreamName); allowed {
+						fromPlugin = e.spec.Transport == transportNative
 						args, errRefs := g.uploads.resolve(params.Arguments)
 						if errRefs != nil {
 							return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: errRefs.Error()}}}, nil
@@ -295,7 +299,12 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 						params.Arguments = args
 					}
 				}
-				return callTool(ctx, gen, principal, &params, call.Session)
+				result, errCall := callTool(ctx, gen, principal, &params, call.Session)
+				// Only plugins are trusted to make the gateway fetch a URL.
+				if errCall == nil && fromPlugin {
+					result = g.linkDownload(ctx, result)
+				}
+				return result, errCall
 			}
 			return next(ctx, method, req)
 		}

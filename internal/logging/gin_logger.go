@@ -72,7 +72,8 @@ func GinLogrusLogger() gin.HandlerFunc {
 			return
 		}
 
-		if shouldSkipGinRequestLogging(c) {
+		// The path of an MCP gateway download is a credential for an hour.
+		if shouldSkipGinRequestLogging(c) || strings.HasPrefix(path, "/mcp/downloads/") {
 			return
 		}
 
