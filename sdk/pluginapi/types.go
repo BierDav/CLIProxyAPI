@@ -203,6 +203,8 @@ type Capabilities struct {
 	ManagementAPI ManagementAPI
 	// QuotaProvider surfaces credential quota and billing information for management clients.
 	QuotaProvider QuotaProvider
+	// MCPServer serves MCP tools through the MCP gateway (fork patch "plugin-mcp", see mcp.go).
+	MCPServer MCPServer
 }
 
 // ExecutorModelScope declares which model-registration paths a plugin executor supports.
