@@ -109,8 +109,18 @@ func TestGuardedMCPServerOnlyCallsTheCurrentInstance(t *testing.T) {
 		t.Fatalf("replaced instance: err = %v", err)
 	}
 
-	// A panic fuses the instance and becomes an error; later calls are refused.
+	// An instance quiesced for its replacement or awaiting recovery is not
+	// called either.
 	h.loaded["p"].runtimeGeneration = 2
+	for _, lp := range []*loadedPlugin{{id: "p", runtimeGeneration: 2, homeSuspended: true}, {id: "p", runtimeGeneration: 2, needsRecovery: true}} {
+		h.loaded["p"] = lp
+		if _, err = guarded.ListMCPTools(context.Background(), pluginapi.MCPListToolsRequest{Server: "lib"}); !errors.Is(err, errMCPPluginGone) {
+			t.Fatalf("suspended=%v recovery=%v: err = %v", lp.homeSuspended, lp.needsRecovery, err)
+		}
+	}
+
+	// A panic fuses the instance and becomes an error; later calls are refused.
+	h.loaded["p"] = &loadedPlugin{id: "p", runtimeGeneration: 2}
 	panicking := guardedMCPServer{host: h, id: "p", generation: 2, inner: panicMCPServer{}}
 	if _, err = panicking.ListMCPTools(context.Background(), pluginapi.MCPListToolsRequest{}); err == nil || !strings.Contains(err.Error(), "panicked") {
 		t.Fatalf("panic: err = %v", err)
