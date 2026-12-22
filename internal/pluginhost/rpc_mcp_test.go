@@ -2,6 +2,7 @@ package pluginhost
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -80,5 +81,44 @@ func TestRPCPluginWithoutMCPServers(t *testing.T) {
 		if plugin.Capabilities.ManagementAPI == nil {
 			t.Fatalf("%s: other capabilities lost", caps)
 		}
+	}
+}
+
+type panicMCPServer struct{ pluginapi.MCPServer }
+
+func (panicMCPServer) ListMCPTools(context.Context, pluginapi.MCPListToolsRequest) (pluginapi.MCPListToolsResponse, error) {
+	panic("boom")
+}
+
+func TestGuardedMCPServerOnlyCallsTheCurrentInstance(t *testing.T) {
+	client := &mcpTestClient{capabilities: `{"mcp_servers":[{"name":"lib"}]}`}
+	plugin, err := registerRPCPlugin(context.Background(), New(), "p", client, pluginabi.MethodPluginRegister, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New()
+	h.loaded["p"] = &loadedPlugin{id: "p", runtimeGeneration: 2}
+	guarded := guardedMCPServer{host: h, id: "p", generation: 2, inner: plugin.Capabilities.MCPServer}
+	if _, err = guarded.ListMCPTools(context.Background(), pluginapi.MCPListToolsRequest{Server: "lib"}); err != nil {
+		t.Fatalf("current instance: %v", err)
+	}
+
+	// A replaced instance is not called again.
+	h.loaded["p"].runtimeGeneration = 3
+	if _, err = guarded.ListMCPTools(context.Background(), pluginapi.MCPListToolsRequest{Server: "lib"}); !errors.Is(err, errMCPPluginGone) {
+		t.Fatalf("replaced instance: err = %v", err)
+	}
+
+	// A panic fuses the instance and becomes an error; later calls are refused.
+	h.loaded["p"].runtimeGeneration = 2
+	panicking := guardedMCPServer{host: h, id: "p", generation: 2, inner: panicMCPServer{}}
+	if _, err = panicking.ListMCPTools(context.Background(), pluginapi.MCPListToolsRequest{}); err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("panic: err = %v", err)
+	}
+	if !h.isPluginFused("p") {
+		t.Fatal("panic did not fuse the plugin")
+	}
+	if _, err = guarded.CallMCPTool(context.Background(), pluginapi.MCPCallToolRequest{Server: "lib", Name: "echo"}); !errors.Is(err, errMCPPluginGone) {
+		t.Fatalf("fused plugin: err = %v", err)
 	}
 }

@@ -7,6 +7,7 @@ package pluginhost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -144,8 +145,60 @@ func (h *Host) MCPServers() []PluginMCPServer {
 				continue
 			}
 			seen[info.Name] = record.id
-			out = append(out, PluginMCPServer{PluginID: record.id, Revision: revision, Info: info, Server: server})
+			guarded := guardedMCPServer{host: h, id: record.id, generation: runtimeGeneration, inner: server}
+			out = append(out, PluginMCPServer{PluginID: record.id, Revision: revision, Info: info, Server: guarded})
 		}
 	}
 	return out
+}
+
+// errMCPPluginGone reports a call to a plugin instance that was fused,
+// unloaded or replaced since the gateway learned about it.
+var errMCPPluginGone = errors.New("plugin is no longer active; its MCP server is being refreshed")
+
+// guardedMCPServer binds MCP calls to the plugin instance they were listed
+// for: a fused, unloaded or replaced instance is not called again, and a
+// panic in the call fuses that instance instead of crashing the host.
+type guardedMCPServer struct {
+	host       *Host
+	id         string
+	generation uint64
+	inner      pluginapi.MCPServer
+}
+
+func (g guardedMCPServer) current() bool {
+	g.host.mu.Lock()
+	defer g.host.mu.Unlock()
+	if g.host.isPluginFusedLocked(g.id) {
+		return false
+	}
+	if g.generation == 0 {
+		return true
+	}
+	lp := g.host.loaded[g.id]
+	return lp != nil && lp.runtimeGeneration == g.generation
+}
+
+func guardMCPCall[T any](g guardedMCPServer, method string, call func() (T, error)) (out T, err error) {
+	if !g.current() {
+		return out, errMCPPluginGone
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			g.host.fusePluginForGeneration(g.id, g.generation, method, recovered)
+			var zero T
+			out, err = zero, fmt.Errorf("plugin %s panicked in %s", g.id, method)
+		}
+	}()
+	return call()
+}
+
+func (g guardedMCPServer) MCPServers() []pluginapi.MCPServerInfo { return g.inner.MCPServers() }
+
+func (g guardedMCPServer) ListMCPTools(ctx context.Context, req pluginapi.MCPListToolsRequest) (pluginapi.MCPListToolsResponse, error) {
+	return guardMCPCall(g, "MCPServer.ListMCPTools", func() (pluginapi.MCPListToolsResponse, error) { return g.inner.ListMCPTools(ctx, req) })
+}
+
+func (g guardedMCPServer) CallMCPTool(ctx context.Context, req pluginapi.MCPCallToolRequest) (pluginapi.MCPCallToolResponse, error) {
+	return guardMCPCall(g, "MCPServer.CallMCPTool", func() (pluginapi.MCPCallToolResponse, error) { return g.inner.CallMCPTool(ctx, req) })
 }
