@@ -175,8 +175,10 @@ func (g guardedMCPServer) current() bool {
 	if g.generation == 0 {
 		return true
 	}
+	// Like executor dispatch, skip an instance that is quiesced for its
+	// replacement or waiting for recovery.
 	lp := g.host.loaded[g.id]
-	return lp != nil && lp.runtimeGeneration == g.generation
+	return lp != nil && lp.runtimeGeneration == g.generation && !lp.homeSuspended && !lp.needsRecovery
 }
 
 func guardMCPCall[T any](g guardedMCPServer, method string, call func() (T, error)) (out T, err error) {
