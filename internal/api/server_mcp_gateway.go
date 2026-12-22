@@ -89,6 +89,7 @@ func (s *Server) registerMCPGatewayManagementRoutes() {
 // getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status and its v8
 // twin.
 func (s *Server) getMCPGatewayStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, s.mcpGateway.Status())
 }
 
