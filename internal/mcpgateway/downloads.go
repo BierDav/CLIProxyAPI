@@ -63,7 +63,29 @@ type downloads struct {
 
 func newDownloads() *downloads {
 	// Only dialing is bounded (by the default transport); streams are not.
-	return &downloads{now: time.Now, client: &http.Client{}, links: map[string]downloadSource{}}
+	client := &http.Client{CheckRedirect: checkDownloadRedirect}
+	return &downloads{now: time.Now, client: client, links: map[string]downloadSource{}}
+}
+
+// checkDownloadRedirect sends the plugin's headers only to the origin the
+// plugin named. Go keeps cookies for subdomains and on a downgrade to http,
+// and tells the next host the source URL as Referer.
+func checkDownloadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	req.Header.Del("Referer")
+	if originOf(req.URL) == originOf(via[0].URL) {
+		return nil
+	}
+	for name := range req.Header {
+		switch name {
+		case "User-Agent", "Accept-Encoding", "Range", "If-Range":
+		default:
+			delete(req.Header, name)
+		}
+	}
+	return nil
 }
 
 func (d *downloads) create(source downloadSource) (string, error) {
@@ -154,7 +176,6 @@ func (g *Gateway) ServeDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid download address", http.StatusBadGateway)
 		return
 	}
-	// The client drops Cookie and Authorization on redirects to other hosts.
 	for name, value := range source.Headers {
 		req.Header.Set(name, value)
 	}
@@ -182,13 +203,19 @@ func (g *Gateway) ServeDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	switch resp.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+	case http.StatusOK, http.StatusPartialContent:
+	case http.StatusRequestedRangeNotSatisfiable:
+		if value := resp.Header.Get("Content-Range"); value != "" {
+			w.Header().Set("Content-Range", value)
+		}
+		http.Error(w, "the requested range is outside the file", http.StatusRequestedRangeNotSatisfiable)
+		return
 	default:
 		http.Error(w, fmt.Sprintf("the source of the file answered HTTP %d; call the tool again for a new URL", resp.StatusCode), http.StatusBadGateway)
 		return
 	}
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable && source.MediaType != "" && source.MediaType != mediaType && (mediaType == "text/html" || mediaType == "application/json") {
+	if source.MediaType != "" && source.MediaType != mediaType && (mediaType == "text/html" || mediaType == "application/json") {
 		http.Error(w, "the source answered with a web page instead of the file; call the tool again for a new URL", http.StatusBadGateway)
 		return
 	}
@@ -198,7 +225,7 @@ func (g *Gateway) ServeDownload(w http.ResponseWriter, r *http.Request) {
 			header.Set(name, value)
 		}
 	}
-	if source.MediaType != "" {
+	if source.MediaType != "" && mediaType != "multipart/byteranges" {
 		header.Set("Content-Type", source.MediaType)
 	}
 	if resp.ContentLength >= 0 {

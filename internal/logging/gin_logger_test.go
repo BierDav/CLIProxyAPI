@@ -237,7 +237,7 @@ func TestGinLogrusLoggerRedactsV8OAuthQueries(t *testing.T) {
 	}
 }
 
-func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
+func TestGinLogrusLoggerSkippedPaths(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger := log.StandardLogger()
 	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
@@ -251,6 +251,8 @@ func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
 		wantLog            bool
 	}{
 		{"get_ok", "GET", "/healthz", 200, false},
+		{"mcp_download", "GET", "/mcp/downloads/token", 200, false},
+		{"mcp_download_head", "HEAD", "/mcp/downloads/token", 404, false},
 		{"head_ok", "HEAD", "/healthz", 200, false},
 		{"success_boundary", "GET", "/healthz", 299, false},
 		{"redirect", "GET", "/healthz", 300, true},
