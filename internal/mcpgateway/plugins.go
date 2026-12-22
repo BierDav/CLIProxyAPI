@@ -43,11 +43,13 @@ func (g *Gateway) SetPluginServers(servers []PluginServer) {
 	if g == nil {
 		return
 	}
+	g.applyMu.Lock()
+	defer g.applyMu.Unlock()
 	g.mu.Lock()
 	g.pluginServers = append([]PluginServer(nil), servers...)
 	cfg, keys := g.lastConfig, g.lastClientKeys
 	g.mu.Unlock()
-	g.Apply(cfg, keys)
+	g.applyLocked(cfg, keys)
 }
 
 // appendPluginSpecs adds a native upstream for each plugin server whose name
