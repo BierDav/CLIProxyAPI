@@ -3,6 +3,7 @@ package mcpgateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -382,7 +383,7 @@ func uploadBase(ctx context.Context) (string, bool) {
 func (g *Gateway) callUploadTool(ctx context.Context) *mcp.CallToolResult {
 	base, ok := uploadBase(ctx)
 	if !ok {
-		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "the gateway cannot tell its own address; set connectors.public-url"}}}
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "the gateway cannot tell its own address; set mcp-gateway.public-url"}}}
 	}
 	token, expires, err := g.uploads.create()
 	if err != nil {
@@ -398,4 +399,34 @@ func (g *Gateway) callUploadTool(ctx context.Context) *mcp.CallToolResult {
 	}
 	text := "Run: " + command + " — it prints JSON with the ref to pass instead of base64 file content."
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}, StructuredContent: out}
+}
+
+func randomToken(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		panic(fmt.Sprintf("mcp gateway: no randomness: %v", err))
+	}
+	return base64.RawURLEncoding.EncodeToString(buf)
+}
+
+func nowString(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+// requestBase is publicURL when set, else the origin of the request
+// (honoring X-Forwarded-Proto and X-Forwarded-Host).
+func requestBase(publicURL string, r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(publicURL), "/"); base != "" {
+		return base
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
+	}
+	host := r.Host
+	if fwd := r.Header.Get("X-Forwarded-Host"); fwd != "" {
+		host = strings.TrimSpace(strings.Split(fwd, ",")[0])
+	}
+	return scheme + "://" + host
 }

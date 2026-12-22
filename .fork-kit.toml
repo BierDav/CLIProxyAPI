@@ -87,11 +87,9 @@ tests = ["go test ./internal/config/ -run UpstreamPanel"]
 
 [[patch]]
 id = "mcp-gateway"
-summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers behind client API keys, with built-in connectors and a page to link their accounts"
+summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers and plugin servers behind client API keys"
 paths = [
   "internal/mcpgateway/**",
-  "internal/api/handlers/management/mcp_gateway.go",
-  "Dockerfile",
   "internal/api/server_mcp_gateway*.go",
   "internal/api/server.go",
   "internal/api/server_management.go",
@@ -100,13 +98,15 @@ paths = [
   "internal/api/server_routes.go",
   "internal/config/config.go",
   "internal/config/config_v8.go",
-  "internal/config/mcp_gateway.go",
+  "internal/config/mcp_gateway*.go",
+  "internal/config/parse.go",
+  "internal/api/handlers/management/config_v8*.go",
   "config.example.yaml",
   "docs/mcp-gateway.md",
   "go.mod",
   "go.sum",
 ]
-tests = ["go test ./internal/mcpgateway/... ./internal/config/... && go test ./internal/api/ -run MCPGateway"]
+tests = ["go test ./internal/mcpgateway/... ./internal/config/... && go test ./internal/api/ -run MCPGateway && go test ./internal/api/handlers/management/ -run LegacyMCPConnectors"]
 
 [[patch]]
 id = "plugin-mcp"

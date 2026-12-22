@@ -702,11 +702,6 @@ func (u *upstream) newClientTransport(procCtx context.Context) (mcp.Transport, e
 		}
 		return clientTransport, nil
 	case transportStdio:
-		if spec.prepare != nil {
-			if errPrepare := spec.prepare(); errPrepare != nil {
-				return nil, fmt.Errorf("prepare server files: %w", errPrepare)
-			}
-		}
 		cmd := exec.CommandContext(procCtx, spec.Command, spec.Args...)
 		cmd.Env = append(os.Environ(), spec.Env...)
 		cmd.Stderr = &stderrLogger{upstream: spec.Name, redact: u.redact}

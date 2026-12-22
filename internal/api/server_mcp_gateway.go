@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
@@ -78,35 +77,19 @@ func (s *Server) closeMCPGateway() {
 	}
 }
 
-// registerMCPGatewayManagementRoutes serves the gateway page, its linking API
-// under /v8/management/mcp-gateway (management key required) and the OAuth
-// callback (authenticated by its single-use state instead).
+// registerMCPGatewayManagementRoutes serves the gateway status under
+// /v8/management/mcp-gateway/status (management key required).
 func (s *Server) registerMCPGatewayManagementRoutes() {
 	if s.mcpGateway == nil || s.mgmt == nil {
 		return
 	}
-	handler := gin.WrapH(mcpgateway.NewLinker(s.mcpGateway, s.mgmt).Handler())
-	available := s.managementAvailabilityMiddleware()
-	s.engine.GET(mcpgateway.PagePath, available, gin.WrapF(mcpgateway.ServePage))
-	s.engine.GET(mcpgateway.CallbackPath, available, handler)
-	for _, route := range mcpgateway.Routes {
-		s.engine.Handle(route[0], mcpgateway.ManagementPrefix+ginPath(route[1]), available, s.mgmt.Middleware(), handler)
-	}
+	s.engine.GET("/v8/management/mcp-gateway/status", s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), s.getMCPGatewayStatus)
 }
 
-// ginPath turns "{name}" path parameters into gin's ":name".
-func ginPath(path string) string {
-	parts := strings.Split(path, "/")
-	for i, part := range parts {
-		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
-			parts[i] = ":" + strings.Trim(part, "{}")
-		}
-	}
-	return strings.Join(parts, "/")
-}
-
-// getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status.
+// getMCPGatewayStatus serves GET /v0/management/mcp-gateway/status and its v8
+// twin.
 func (s *Server) getMCPGatewayStatus(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, s.mcpGateway.Status())
 }
 
