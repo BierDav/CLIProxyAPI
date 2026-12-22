@@ -7,6 +7,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/mcpgateway"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -40,6 +41,12 @@ func (s *Server) setupMCPGatewayRoutes(cfg *config.Config) {
 	// Every method reaches the handler, so any request uses the URL up and a
 	// logged upload path is never usable.
 	s.engine.Any(mcpgateway.UploadPathPrefix+":token", s.mcpGatewayEnabled, upload)
+	// Download URLs work the same way, but stay valid for an hour, so their
+	// path must not reach the access log (see mcpgateway/downloads.go).
+	s.engine.GET(mcpgateway.DownloadPathPrefix+":token", s.mcpGatewayEnabled, func(c *gin.Context) {
+		logging.SkipGinRequestLogging(c)
+		s.mcpGateway.ServeDownload(c.Writer, c.Request)
+	})
 }
 
 // mcpGatewayEnabled answers 404 before authentication when the gateway is off.
