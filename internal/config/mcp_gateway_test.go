@@ -160,3 +160,37 @@ func TestMCPGatewayPublicURL(t *testing.T) {
 		t.Fatalf("legacy connectors leak into JSON: %s (%v)", encoded, errMarshal)
 	}
 }
+
+// Saving keeps connectors values byte for byte: an unquoted password that
+// looks like an octal number stays a string and is not rewritten as 668.
+func TestMCPGatewayLegacyConnectorsSaveLossless(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := "config-version: 8\naccess:\n  api-keys: [k]\nmcp-gateway:\n  enabled: true\n  connectors:\n    public-url: https://admin.example.com\n    mailbox:\n      accounts:\n        - alias: work\n          password: 001234\n          port: 0x3e1\n"
+	if errWrite := os.WriteFile(path, []byte(raw), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg, errLoad := LoadConfig(path)
+	if errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	cfg.MCPGateway.ToolCacheTTL = "2m"
+	if errSave := SaveConfigPreserveComments(path, cfg, true); errSave != nil {
+		t.Fatal(errSave)
+	}
+	saved, errRead := os.ReadFile(path)
+	if errRead != nil {
+		t.Fatal(errRead)
+	}
+	for _, want := range []string{"password: 001234", "port: 0x3e1", "tool-cache-ttl: 2m"} {
+		if !strings.Contains(string(saved), want) {
+			t.Fatalf("saved config lost %q:\n%s", want, saved)
+		}
+	}
+	reloaded, errReload := LoadConfig(path)
+	if errReload != nil {
+		t.Fatal(errReload)
+	}
+	if got := reloaded.MCPGateway.EffectivePublicURL(); got != "https://admin.example.com" {
+		t.Fatalf("EffectivePublicURL = %q", got)
+	}
+}
