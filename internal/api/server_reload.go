@@ -181,7 +181,7 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 	if exampleAPIKeySafeModeRequired {
 		s.exampleAPIKeySafeModeActive.Store(true)
 	}
-	accessConfigApplied := s.applyAccessConfig(oldCfg, cfg)
+	accessConfigApplied := s.applyAccessAndMCPConfig(oldCfg, cfg)
 	if accessConfigApplied || exampleAPIKeySafeModeRequired {
 		s.exampleAPIKeySafeModeActive.Store(exampleAPIKeySafeModeRequired)
 	}

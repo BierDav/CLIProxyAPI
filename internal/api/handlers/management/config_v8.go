@@ -83,6 +83,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 					deleteConfigV8Path(server, []string{"credential"})
 				}
 			}
+			deleteConfigV8Path(configV8Node(root, []string{"mcp-gateway"}), []string{"connectors"})
 			h.injectV8APIKeyAuthIndexesLocked(root, data)
 		}
 		value := configV8Node(root, parts)
@@ -190,6 +191,7 @@ func (h *Handler) ConfigV8(c *gin.Context) {
 	}
 	if !yamlRequest && c.Request.Method != http.MethodDelete {
 		preserveV8TURNSecrets(root, before)
+		preserveV8MCPConnectors(root, before)
 	}
 	// Revisions are owned by Home and must not become ordinary editable settings.
 	for _, field := range []string{"credentials/concurrency/lifecycle-config-revision", "credentials/concurrency/observation-barrier-revision", "plugins/auth-revision"} {
@@ -399,6 +401,19 @@ func preserveV8TURNSecrets(root, before *yaml.Node) {
 			break
 		}
 	}
+}
+
+// JSON reads hide mcp-gateway.connectors, the section of the removed built-in
+// connectors, because it may hold account passwords and tokens. Keep the
+// stored section when a JSON write of a present mcp-gateway omits it. DELETE
+// and YAML writes retain full replacement semantics.
+func preserveV8MCPConnectors(root, before *yaml.Node) {
+	gateway := configV8Node(root, []string{"mcp-gateway"})
+	previous := configV8Node(before, []string{"mcp-gateway", "connectors"})
+	if gateway == nil || gateway.Kind != yaml.MappingNode || previous == nil || configV8Node(gateway, []string{"connectors"}) != nil {
+		return
+	}
+	gateway.Content = append(gateway.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "connectors"}, cloneConfigV8Node(previous))
 }
 
 func configV8Node(root *yaml.Node, parts []string) *yaml.Node {

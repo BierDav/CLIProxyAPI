@@ -131,9 +131,10 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	}
 
 	cfg.RemoteManagement.PanelGitHubRepository = strings.TrimSpace(cfg.RemoteManagement.PanelGitHubRepository)
-	if cfg.RemoteManagement.PanelGitHubRepository == "" {
+	if cfg.RemoteManagement.PanelGitHubRepository == "" || strings.EqualFold(strings.TrimSuffix(cfg.RemoteManagement.PanelGitHubRepository, "/"), upstreamPanelGitHubRepository) {
 		cfg.RemoteManagement.PanelGitHubRepository = DefaultPanelGitHubRepository
 	}
+	cfg.ChannelModelPrefix = normalizeChannelModelPrefix(cfg.ChannelModelPrefix)
 
 	cfg.Pprof.Addr = strings.TrimSpace(cfg.Pprof.Addr)
 	if cfg.Pprof.Addr == "" {
@@ -192,6 +193,7 @@ func (cfg *Config) sanitizeStartupConfig() {
 	cfg.SanitizeOAuthSettings()
 	cfg.SanitizeOAuthRequestScopedErrors()
 	cfg.SanitizePayloadRules()
+	cfg.MCPGateway.WarnLegacyMCPGateway()
 
 }
 

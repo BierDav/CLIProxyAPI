@@ -1782,7 +1782,8 @@ func validPlugin(plugin pluginapi.Plugin) bool {
 		caps.UsagePlugin != nil ||
 		caps.CommandLinePlugin != nil ||
 		caps.ManagementAPI != nil ||
-		caps.QuotaProvider != nil
+		caps.QuotaProvider != nil ||
+		caps.MCPServer != nil
 }
 
 func typeName(v any) string {

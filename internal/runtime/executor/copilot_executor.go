@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -252,6 +253,8 @@ type copilotPreparedRequest struct {
 	replayAuth          string
 	replayOpts          cliproxyexecutor.Options
 	original, body      []byte
+	// fusionSession authorizes this request through Copilot Fusion.
+	fusionSession string
 }
 
 // Fusion Responses clients get function_call item IDs rebuilt from call_id.
@@ -513,6 +516,11 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		_ = doc.Delete("top_p")
 		_ = doc.Delete("top_k")
 	}
+	if to == sdktranslator.FormatOpenAIResponse {
+		if _, refused := copilotCurrentTurnOnly.Load(baseModel); refused {
+			dropAllTurnsContext(doc)
+		}
+	}
 	helps.ApplyCopilotPayloadConfigDoc(e.cfg, e.Identifier(), baseModel, to.String(), from.String(), "", doc, originalTo, requestedModel, helps.PayloadRequestPath(opts), opts.Headers, grok, sourceModelIDs...)
 	if grok != nil && grok.MissingRequiredTool(doc) {
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: "copilot: Grok tool_choice requires a tool that is unavailable on this route"}
@@ -533,6 +541,82 @@ func (e *CopilotExecutor) prepareRoute(ctx context.Context, auth *cliproxyauth.A
 		return copilotPreparedRequest{}, statusErr{code: http.StatusBadRequest, msg: fmt.Sprintf("copilot: max_tokens exceeds this model's non-streaming limit of %d; lower max_tokens or enable streaming", route.NonStreamingOutput)}
 	}
 	return copilotPreparedRequest{grok: grok, responseTranslators: responseTranslators, route: route, input: input, original: original, body: doc.Bytes(), messagesCapture: messagesCapture, responsesCapture: responsesCapture, responsesInput: responsesInput, fusionInput: fusionInput, auto: resolved.auto, replayLinks: replayLinks, replayAuth: replayAuth, replayOpts: replayOpts}, nil
+}
+
+// startFusion opens a Copilot Fusion session for this request's latest prompt.
+func (e *CopilotExecutor) startFusion(ctx context.Context, auth *cliproxyauth.Auth, payload []byte, from sdktranslator.Format) (copilot.FusionSession, error) {
+	base, _ := auth.Metadata["base_url"].(string)
+	token, _ := auth.Metadata["access_token"].(string)
+	if token == "" || !copilot.TrustedAPI(base) {
+		return copilot.FusionSession{}, statusErr{code: http.StatusUnauthorized, msg: "copilot: missing usable credentials"}
+	}
+	prompt, hasImage := helps.CopilotFusionPrompt(payload, from)
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 30*time.Second)
+	session, err := copilot.StartFusion(ctx, client, base, token, prompt, hasImage)
+	var status copilot.HTTPError
+	if errors.As(err, &status) {
+		return copilot.FusionSession{}, statusErr{code: status.Code, msg: fmt.Sprintf("copilot: Copilot Fusion session request failed with HTTP %d", status.Code)}
+	}
+	return session, err
+}
+
+// authorizeThroughFusion handles GitHub refusing an explicit model with
+// model_not_supported. Some plans (student accounts) may use a model only
+// through Copilot Fusion; when Fusion authorizes the requested model, the
+// request is retried with that session. Fusion never substitutes a different
+// model for an explicit request.
+func (e *CopilotExecutor) authorizeThroughFusion(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, err error) error {
+	var status statusErr
+	if prepared.fusionSession != "" || !errors.As(err, &status) || status.code != http.StatusBadRequest ||
+		ojson.GetBytesNoCopy([]byte(status.msg), "error.code").String() != "model_not_supported" {
+		return err
+	}
+	session, errFusion := e.startFusion(ctx, auth, req.Payload, opts.SourceFormat)
+	if errFusion != nil {
+		return err
+	}
+	requested := prepared.route.Info.ID
+	if !strings.EqualFold(session.Model, requested) {
+		// "not available for your plan" lets the auth manager cool this model
+		// down for this account and try another credential.
+		doc := ojson.NewDocString(`{"error":{"code":"model_not_available_for_plan","type":"invalid_request_error"}}`)
+		_ = doc.Set("error.message", fmt.Sprintf("Copilot Fusion authorized %s, but %s is not available for your plan on this account. Use copilot/fusion-standard to let GitHub choose an available model.", session.Model, requested))
+		return statusErr{code: http.StatusBadRequest, msg: doc.String()}
+	}
+	prepared.fusionSession = session.Token
+	return nil
+}
+
+// copilotCurrentTurnOnly holds the models GitHub refused reasoning.context
+// "all_turns" for; gpt-5.3-codex accepts only "auto" and "current_turn".
+// Clients that ask for all_turns would otherwise fail on every request.
+var copilotCurrentTurnOnly sync.Map
+
+// dropAllTurnsContext removes reasoning.context "all_turns", leaving the
+// model's own default.
+func dropAllTurnsContext(doc *ojson.Doc) bool {
+	if doc.Get("reasoning.context").String() != "all_turns" {
+		return false
+	}
+	return doc.Delete("reasoning.context") == nil
+}
+
+// retryWithoutAllTurns handles GitHub refusing reasoning.context "all_turns"
+// for the selected model: it removes the field from the prepared request and
+// remembers the model, so later requests leave it out up front.
+func retryWithoutAllTurns(prepared *copilotPreparedRequest, err error) bool {
+	var status statusErr
+	if !errors.As(err, &status) || status.code != http.StatusBadRequest ||
+		!strings.Contains(ojson.GetBytesNoCopy([]byte(status.msg), "error.message").String(), "'all_turns'") {
+		return false
+	}
+	doc := ojson.NewDoc(prepared.body)
+	if !dropAllTurnsContext(doc) {
+		return false
+	}
+	copilotCurrentTurnOnly.Store(prepared.route.Info.ID, struct{}{})
+	prepared.body = doc.Bytes()
+	return true
 }
 
 func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options, prepared *copilotPreparedRequest, reporter *helps.UsageReporter) (*http.Response, error) {
@@ -571,6 +655,9 @@ func (e *CopilotExecutor) send(ctx context.Context, auth *cliproxyauth.Auth, opt
 	if role := prepared.auto.Step().Role; role == "critic" || role == "escalation" {
 		httpReq.Header.Set("X-Interaction-Type", "conversation-agent")
 		httpReq.Header.Set("X-Interaction-Id", httpReq.Header.Get("X-Client-Session-Id"))
+	}
+	if prepared.fusionSession != "" {
+		copilot.SetFusionHeaders(httpReq.Header, prepared.fusionSession)
 	}
 	reporter.SetUpstreamModel(prepared.route.Info.ID)
 	reporter.SetTranslatedRequestMetadata(prepared.body, prepared.route.Format.String())

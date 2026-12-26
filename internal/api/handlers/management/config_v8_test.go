@@ -1591,3 +1591,65 @@ func TestConfigV8GetRawYAML(t *testing.T) {
 		}
 	})
 }
+
+// JSON reads hide mcp-gateway.connectors, which may hold account passwords,
+// and a JSON write that omits it keeps the stored section. DELETE still
+// removes it.
+func TestConfigV8JSONKeepsLegacyMCPConnectors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := []byte(`config-version: 8
+mcp-gateway:
+  enabled: true
+  connectors:
+    public-url: https://admin.example.com
+    mailbox:
+      accounts:
+        - alias: work
+          password: 001234
+`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	r := gin.New()
+	r.GET("/v8/management/config", h.ConfigV8)
+	r.PUT("/v8/management/config", h.ConfigV8)
+	r.GET("/v8/management/config/*path", h.ConfigV8)
+	r.PUT("/v8/management/config/*path", h.ConfigV8)
+	r.DELETE("/v8/management/config/*path", h.ConfigV8)
+	for _, url := range []string{"/v8/management/config", "/v8/management/config/mcp-gateway"} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", url, w.Code, w.Body.String())
+		}
+		body := w.Body.String()
+		if strings.Contains(body, "connectors") || strings.Contains(body, "admin.example.com") {
+			t.Fatalf("GET %s served the connectors section: %s", url, body)
+		}
+		w = httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPut, url, strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s", url, w.Code, w.Body.String())
+		}
+		saved, errRead := os.ReadFile(path)
+		if errRead != nil {
+			t.Fatal(errRead)
+		}
+		if !strings.Contains(string(saved), "password: 001234") || !strings.Contains(string(saved), "public-url: https://admin.example.com") {
+			t.Fatalf("PUT %s dropped the connectors section:\n%s", url, saved)
+		}
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/v8/management/config/mcp-gateway/connectors", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("DELETE status=%d body=%s", w.Code, w.Body.String())
+	}
+	if saved, _ := os.ReadFile(path); strings.Contains(string(saved), "connectors") {
+		t.Fatalf("DELETE kept the connectors section:\n%s", saved)
+	}
+}

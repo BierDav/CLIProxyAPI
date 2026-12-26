@@ -96,7 +96,11 @@ func (s *Server) setupRoutes() {
 		v1.POST("/alpha/search", s.codexAlphaSearch)
 		v1.POST("/live", s.codexLiveHandler.Handle)
 		v1.GET("/live/:call_id", s.codexLiveHandler.HandleSideband)
+		v1.POST("/live/sessions", s.codexLiveHandler.HandleLiveSession)
+		v1.GET("/live/sessions/:call_id/attach", s.codexLiveHandler.HandleSideband)
 	}
+
+	s.setupMCPGatewayRoutes(s.cfg)
 
 	s.engine.GET("/v1/tunnel", s.handleWebsocketTunnel)
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodTrace, http.MethodConnect} {

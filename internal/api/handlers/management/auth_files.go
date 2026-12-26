@@ -793,6 +793,10 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if fields.Note != "" {
 		entry["note"] = fields.Note
 	}
+	// Fork patch "channel-model-prefix": the panel names an account by its prefix.
+	if prefix := strings.TrimSpace(auth.Prefix); prefix != "" {
+		entry["prefix"] = prefix
+	}
 	if fields.Weight != nil {
 		entry[coreauth.AttributeWeight] = *fields.Weight
 	}

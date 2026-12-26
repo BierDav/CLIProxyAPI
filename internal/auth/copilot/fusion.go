@@ -64,7 +64,7 @@ type FusionPlan struct {
 
 func (c *Catalog) fusionRoute(id string) (Route, bool) {
 	m, ok := c.models[id]
-	if !ok || reservedModel(id) || (len(m.Billing.RestrictedTo) != 0 && c.accountPlan != "" && !slices.Contains(m.Billing.RestrictedTo, c.accountPlan)) {
+	if !ok || !m.publicModel() || (len(m.Billing.RestrictedTo) != 0 && c.accountPlan != "" && !slices.Contains(m.Billing.RestrictedTo, c.accountPlan)) {
 		return Route{}, false
 	}
 	info := registry.LookupStaticModelInfoByChannel(id, Provider)

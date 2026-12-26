@@ -10,10 +10,13 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -35,6 +38,26 @@ var opusCodec = webrtc.RTPCodecCapability{
 	SDPFmtpLine: "minptime=10;useinbandfec=1",
 }
 
+var videoRTCPFeedback = []webrtc.RTCPFeedback{
+	{Type: webrtc.TypeRTCPFBGoogREMB},
+	{Type: webrtc.TypeRTCPFBCCM, Parameter: "fir"},
+	{Type: webrtc.TypeRTCPFBNACK},
+	{Type: webrtc.TypeRTCPFBNACK, Parameter: "pli"},
+}
+
+// h264Codec is the H.264 profile used for GPT-Live-1.2 video sharing. The relay forwards
+// the bitstream without transcoding, so it only relays constrained baseline client video;
+// every WebRTC browser supports it (RFC 7742).
+var h264Codec = webrtc.RTPCodecParameters{
+	RTPCodecCapability: webrtc.RTPCodecCapability{
+		MimeType:     webrtc.MimeTypeH264,
+		ClockRate:    90000,
+		SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		RTCPFeedback: videoRTCPFeedback,
+	},
+	PayloadType: 102,
+}
+
 type pionMediaRelay struct {
 	downstreamAPI    *webrtc.API
 	upstreamAPI      *webrtc.API
@@ -47,6 +70,7 @@ type pionMediaSession struct {
 	downstream *webrtc.PeerConnection
 	upstream   *webrtc.PeerConnection
 	bridge     *dataChannelBridge
+	video      *videoRelay
 
 	done           chan struct{}
 	closeOnce      sync.Once
@@ -189,6 +213,9 @@ func newPionAPIWithOptions(relayConfig config.CodexLiveMediaRelayConfig, filterP
 	}, webrtc.RTPCodecTypeAudio); errRegister != nil {
 		return nil, fmt.Errorf("register Opus codec: %w", errRegister)
 	}
+	if errRegister := mediaEngine.RegisterCodec(h264Codec, webrtc.RTPCodecTypeVideo); errRegister != nil {
+		return nil, fmt.Errorf("register H.264 codec: %w", errRegister)
+	}
 	interceptorRegistry := &interceptor.Registry{}
 	if errRegister := webrtc.RegisterDefaultInterceptors(mediaEngine, interceptorRegistry); errRegister != nil {
 		return nil, fmt.Errorf("register WebRTC interceptors: %w", errRegister)
@@ -324,17 +351,34 @@ func (r *pionMediaRelay) NewSession(ctx context.Context, clientOffer string, rou
 	}
 	go drainRTCP("upstream", upstreamSender, session.done)
 
-	downstream.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus) {
-			return
+	if offerSendsH264Video(clientOffer) {
+		video, errVideo := newVideoRelay(downstream, upstream, session.done)
+		if errVideo != nil {
+			_ = session.Close()
+			return nil, "", errVideo
 		}
-		go relayRTP("downstream-to-upstream", track, toOpenAI, session.done)
+		video.onFirstPacket = func(track *webrtc.TrackRemote) {
+			fields := session.logFields("local")
+			fields["codec"] = track.Codec().SDPFmtpLine
+			log.WithFields(fields).Info("codex live WebRTC video forwarding started")
+		}
+		session.video = video
+		log.WithFields(session.logFields("session")).Info("codex live WebRTC video relay negotiated")
+	}
+
+	downstream.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		switch {
+		case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus):
+			go relayRTP("downstream-to-upstream", track, toOpenAI, session.done, nil)
+		case strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeH264):
+			session.video.relay(track)
+		}
 	})
 	upstream.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if !strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus) {
 			return
 		}
-		go relayRTP("upstream-to-downstream", track, toDesktop, session.done)
+		go relayRTP("upstream-to-downstream", track, toDesktop, session.done, nil)
 	})
 	downstream.OnDataChannel(func(channel *webrtc.DataChannel) {
 		if channel.Label() != realtimeDataChannelLabel {
@@ -382,6 +426,11 @@ func (s *pionMediaSession) AcceptUpstreamAnswer(ctx context.Context, upstreamAns
 		return "", errors.New("Codex live media session unavailable")
 	}
 	answerToApply := upstreamAnswer
+	if s.video != nil {
+		fields := s.logFields("remote")
+		fields["upstream_video"] = answerVideoState(upstreamAnswer)
+		log.WithFields(fields).Info("codex live WebRTC upstream video answer")
+	}
 	if s.proxyDialer != nil {
 		rewrittenAnswer, tunnels, errProxy := prepareProxiedUpstreamAnswer(upstreamAnswer, s.localOffer, s.proxyDialer)
 		if errProxy != nil {
@@ -540,6 +589,7 @@ func (s *pionMediaSession) CloseWithReason(reason string) error {
 	s.closeOnce.Do(func() {
 		fields := s.logFields("session")
 		fields["reason"] = reason
+		s.video.logFields(fields)
 		log.WithFields(fields).Info("codex live WebRTC media session closing")
 		close(s.done)
 		if s.bridge != nil {
@@ -559,6 +609,7 @@ func (s *pionMediaSession) CloseWithReason(reason string) error {
 			s.releaseSlot()
 		}
 		s.closeErr = errors.Join(closeErrors...)
+		s.video.logFields(fields)
 		if s.closeErr != nil {
 			log.WithFields(fields).WithError(s.closeErr).Warn("codex live WebRTC media session closed with errors")
 		} else {
@@ -596,6 +647,9 @@ func (s *pionMediaSession) installStateHandlers() {
 				log.WithFields(fields).Info("codex live WebRTC peer connected")
 				if peer == "remote" {
 					s.logForwardingStarted()
+					// Video packets sent before the remote peer connected were dropped,
+					// so ask the client for a fresh keyframe.
+					s.video.requestKeyFrame()
 				}
 			case webrtc.PeerConnectionStateDisconnected:
 				log.WithFields(fields).Warn("codex live WebRTC peer disconnected")
@@ -641,7 +695,9 @@ func (s *pionMediaSession) fail(reason string, err error) {
 	})
 }
 
-func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.TrackLocalStaticRTP, done <-chan struct{}) {
+// relayRTP copies RTP packets from source to destination until either side closes.
+// onWrite, when set, sees each packet after it was written.
+func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.TrackLocalStaticRTP, done <-chan struct{}, onWrite func(*rtp.Packet)) {
 	for {
 		packet, _, errRead := source.ReadRTP()
 		if errRead != nil {
@@ -657,7 +713,214 @@ func relayRTP(name string, source *webrtc.TrackRemote, destination *webrtc.Track
 			}
 			return
 		}
+		if onWrite != nil {
+			onWrite(packet)
+		}
 	}
+}
+
+// videoRelay forwards the client's H.264 video track to OpenAI and passes OpenAI's
+// keyframe requests back to the client.
+type videoRelay struct {
+	downstream *webrtc.PeerConnection
+	upstream   *webrtc.PeerConnection
+	toOpenAI   *webrtc.TrackLocalStaticRTP
+	done       <-chan struct{}
+
+	mu         sync.Mutex
+	relaying   bool
+	sourceSSRC uint32
+
+	// Counters for the session close log, which shows whether video reached OpenAI.
+	packets              atomic.Uint64
+	bytes                atomic.Uint64
+	upstreamKeyFrameAsks atomic.Uint64
+	onFirstPacket        func(*webrtc.TrackRemote)
+}
+
+func newVideoRelay(downstream, upstream *webrtc.PeerConnection, done <-chan struct{}) (*videoRelay, error) {
+	toOpenAI, errTrack := webrtc.NewTrackLocalStaticRTP(h264Codec.RTPCodecCapability, "video", "codex-live")
+	if errTrack != nil {
+		return nil, fmt.Errorf("create upstream video track: %w", errTrack)
+	}
+	transceiver, errTransceiver := upstream.AddTransceiverFromTrack(toOpenAI, webrtc.RTPTransceiverInit{
+		Direction: webrtc.RTPTransceiverDirectionSendonly,
+	})
+	if errTransceiver != nil {
+		return nil, fmt.Errorf("add upstream video track: %w", errTransceiver)
+	}
+	video := &videoRelay{downstream: downstream, upstream: upstream, toOpenAI: toOpenAI, done: done}
+	go video.forwardKeyFrameRequests(transceiver.Sender())
+	return video, nil
+}
+
+// relay starts forwarding the first client video track. Later video tracks are ignored
+// because the upstream offer carries a single video sender.
+func (v *videoRelay) relay(source *webrtc.TrackRemote) {
+	if v == nil || !isConstrainedBaselineH264(source.Codec().SDPFmtpLine) {
+		return
+	}
+	v.mu.Lock()
+	if v.relaying {
+		v.mu.Unlock()
+		return
+	}
+	v.relaying = true
+	v.sourceSSRC = uint32(source.SSRC())
+	v.mu.Unlock()
+	v.requestKeyFrame()
+	go relayRTP("downstream-to-upstream-video", source, v.toOpenAI, v.done, func(packet *rtp.Packet) {
+		// Pion drops writes without an error until the upstream peer is connected: count only sent ones.
+		if v.upstream.ConnectionState() != webrtc.PeerConnectionStateConnected {
+			return
+		}
+		if v.packets.Add(1) == 1 && v.onFirstPacket != nil {
+			v.onFirstPacket(source)
+		}
+		v.bytes.Add(uint64(len(packet.Payload)))
+	})
+}
+
+// logFields reports how much client video the relay forwarded to OpenAI.
+func (v *videoRelay) logFields(fields log.Fields) {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	relaying := v.relaying
+	v.mu.Unlock()
+	fields["video_track"] = relaying
+	fields["video_packets"] = v.packets.Load()
+	fields["video_bytes"] = v.bytes.Load()
+	fields["video_keyframe_requests"] = v.upstreamKeyFrameAsks.Load()
+}
+
+func (v *videoRelay) requestKeyFrame() {
+	if v == nil {
+		return
+	}
+	v.mu.Lock()
+	relaying, sourceSSRC := v.relaying, v.sourceSSRC
+	v.mu.Unlock()
+	if !relaying {
+		return
+	}
+	if errWrite := v.downstream.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: sourceSSRC}}); errWrite != nil && !isClosedMediaError(errWrite, v.done) {
+		log.WithError(errWrite).Debug("codex live media: request video keyframe")
+	}
+}
+
+func (v *videoRelay) forwardKeyFrameRequests(sender *webrtc.RTPSender) {
+	for {
+		packets, _, errRead := sender.ReadRTCP()
+		if errRead != nil {
+			if !isClosedMediaError(errRead, v.done) {
+				log.WithError(errRead).Debug("codex live media: upstream video RTCP reader stopped")
+			}
+			return
+		}
+		if requests := keyFrameRequests(packets); requests > 0 {
+			v.upstreamKeyFrameAsks.Add(uint64(requests))
+			v.requestKeyFrame()
+		}
+	}
+}
+
+// keyFrameRequests counts the PLI and FIR packets in a compound RTCP packet.
+func keyFrameRequests(packets []rtcp.Packet) int {
+	requests := 0
+	for _, packet := range packets {
+		switch packet.(type) {
+		case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+			requests++
+		}
+	}
+	return requests
+}
+
+// offerSendsH264Video reports whether the client offer includes an active constrained
+// baseline H.264 video section that the client sends, which GPT-Live-1.2 uses for camera and
+// screen sharing.
+func offerSendsH264Video(offer string) bool {
+	parsed := &sdp.SessionDescription{}
+	if errUnmarshal := parsed.UnmarshalString(offer); errUnmarshal != nil {
+		return false
+	}
+	for _, media := range parsed.MediaDescriptions {
+		if media == nil || media.MediaName.Media != "video" || media.MediaName.Port.Value == 0 {
+			continue
+		}
+		h264PayloadTypes := make(map[string]bool)
+		fmtpLines := make(map[string]string)
+		sends := true
+		for _, attribute := range media.Attributes {
+			payloadType, value, _ := strings.Cut(attribute.Value, " ")
+			switch attribute.Key {
+			case "rtpmap":
+				if strings.EqualFold(value, "H264/90000") {
+					h264PayloadTypes[payloadType] = true
+				}
+			case "fmtp":
+				fmtpLines[payloadType] = value
+			case "recvonly", "inactive":
+				sends = false
+			}
+		}
+		if !sends {
+			continue
+		}
+		for payloadType := range h264PayloadTypes {
+			if isConstrainedBaselineH264(fmtpLines[payloadType]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// answerVideoState summarizes the video section of an SDP answer for logs: whether the
+// remote side rejected it, its direction, and the codecs it accepted.
+func answerVideoState(answer string) string {
+	parsed := &sdp.SessionDescription{}
+	if errUnmarshal := parsed.UnmarshalString(answer); errUnmarshal != nil {
+		return "unparsable answer"
+	}
+	for _, media := range parsed.MediaDescriptions {
+		if media == nil || media.MediaName.Media != "video" {
+			continue
+		}
+		if media.MediaName.Port.Value == 0 {
+			return "rejected"
+		}
+		direction := "sendrecv"
+		var codecs []string
+		for _, attribute := range media.Attributes {
+			switch attribute.Key {
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				direction = attribute.Key
+			case "rtpmap", "fmtp":
+				codecs = append(codecs, attribute.Key+":"+attribute.Value)
+			}
+		}
+		return direction + " " + strings.Join(codecs, " ")
+	}
+	return "missing"
+}
+
+// isConstrainedBaselineH264 reports whether an H.264 fmtp line matches the profile
+// (profile_idc 0x42, profile_iop 0xe0) and packetization-mode 1 that h264Codec carries.
+func isConstrainedBaselineH264(fmtpLine string) bool {
+	constrainedBaseline, packetizationMode := false, false
+	for _, parameter := range strings.Split(fmtpLine, ";") {
+		key, value, _ := strings.Cut(strings.TrimSpace(parameter), "=")
+		switch strings.ToLower(key) {
+		case "profile-level-id":
+			constrainedBaseline = len(value) == 6 && strings.HasPrefix(strings.ToLower(value), "42e0")
+		case "packetization-mode":
+			packetizationMode = value == "1"
+		}
+	}
+	return constrainedBaseline && packetizationMode
 }
 
 func normalizeRTPPacket(packet *rtp.Packet) {

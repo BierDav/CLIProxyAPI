@@ -366,11 +366,21 @@ func realtimeSessionResponse(session json.RawMessage, sessionID string, expiresA
 	return json.Marshal(response)
 }
 
+// codexLiveModelAliases maps public Live API model IDs to the Codex backend slugs
+// that ChatGPT OAuth credentials accept.
+var codexLiveModelAliases = map[string]string{
+	"gpt-live-1.1": "gpt-live-1.1-codex",
+	"gpt-live-1.2": "gpt-live-1.2-codex",
+}
+
 func codexRealtimeModel(model string) string {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
 	if lower == "" || lower == "gpt-realtime" || strings.HasPrefix(lower, "gpt-realtime-") || strings.Contains(lower, "realtime-preview") {
 		return defaultLiveModel
+	}
+	if alias, ok := codexLiveModelAliases[lower]; ok {
+		return alias
 	}
 	return trimmed
 }

@@ -64,6 +64,14 @@ type Config struct {
 	// Plugins configures dynamic plugin discovery and per-plugin settings.
 	Plugins PluginsConfig `yaml:"plugins" json:"plugins"`
 
+	// MCPGateway configures the MCP gateway at /mcp (fork patch "mcp-gateway").
+	MCPGateway MCPGatewayConfig `yaml:"mcp-gateway,omitempty" json:"mcp-gateway,omitempty"`
+
+	// ChannelModelPrefix maps OAuth channels to a model prefix shared by all
+	// their accounts (fork patch "channel-model-prefix"). A configuration file
+	// without it gets DefaultChannelModelPrefix.
+	ChannelModelPrefix map[string]string `yaml:"channel-model-prefix,omitempty" json:"channel-model-prefix,omitempty"`
+
 	// AuthDir is the directory where authentication token files are stored.
 	AuthDir string `yaml:"auth-dir" json:"-"`
 
