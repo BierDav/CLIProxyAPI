@@ -210,6 +210,8 @@ func (c *Catalog) AllowsPublicModel(id string) bool {
 	return ok && model.publicModel()
 }
 
+// Routes lists the presets the account serves, then the account's other chat
+// models (fork patch "copilot-plugin-parity").
 func (c *Catalog) Routes() []Route {
 	if c == nil {
 		return nil
@@ -220,6 +222,18 @@ func (c *Catalog) Routes() []Route {
 			routes = append(routes, route)
 		}
 	}
+	accountOnly := make([]string, 0, len(c.models))
+	for id := range c.models {
+		if registry.LookupStaticModelInfoByChannel(id, Provider) == nil {
+			accountOnly = append(accountOnly, id)
+		}
+	}
+	slices.Sort(accountOnly)
+	for _, id := range accountOnly {
+		if route, ok := c.Route(id); ok {
+			routes = append(routes, route)
+		}
+	}
 	return routes
 }
 
@@ -227,7 +241,16 @@ func (c *Catalog) Route(modelID string) (Route, bool) {
 	if c == nil {
 		return Route{}, false
 	}
-	return c.resolve(registry.LookupStaticModelInfoByChannel(modelID, Provider))
+	if preset := registry.LookupStaticModelInfoByChannel(modelID, Provider); preset != nil {
+		return c.resolve(preset)
+	}
+	// Accounts can serve models without a preset; their directory entry
+	// supplies the capabilities.
+	model, ok := c.models[modelID]
+	if !ok {
+		return Route{}, false
+	}
+	return model.route(&registry.ModelInfo{ID: modelID}, false)
 }
 
 // resolve combines a detached preset with the selected account's capabilities.
@@ -270,8 +293,16 @@ func (c *Catalog) HomeRoute(modelID string, info *registry.ModelInfo) (Route, bo
 }
 
 func (m Model) publicModel() bool {
+	return m.servableModel() && (m.Picker == nil || *m.Picker)
+}
+
+// servableModel is publicModel without the picker flag (fork patch
+// "copilot-plugin-parity"): the flag only controls the official clients' model
+// menu, and some plans (student accounts) mark every model hidden but still
+// serve them. Fusion phases keep the picker check.
+func (m Model) servableModel() bool {
 	return m.ID != "" && !reservedModel(m.ID) && (m.Policy.State == "" || m.Policy.State == "enabled") &&
-		(m.Picker == nil || *m.Picker) && (m.Capabilities.Type == "" || m.Capabilities.Type == "chat")
+		(m.Capabilities.Type == "" || m.Capabilities.Type == "chat")
 }
 
 type Route struct {
@@ -329,13 +360,18 @@ func (m Model) route(info *registry.ModelInfo, cold bool) (Route, bool) {
 		}
 		return Route{Format: translator.FormatOpenAIDecisions, Endpoint: Decisions, Info: info}, true
 	}
-	if !m.publicModel() || IsDecisionsModel(m.ID) {
+	if !m.servableModel() || IsDecisionsModel(m.ID) {
 		return Route{}, false
 	}
 	profile := compatibility[m.ID]
 	endpoints := m.Endpoints
 	if endpoints == nil && profile.Endpoint != "" {
 		endpoints = []string{profile.Endpoint}
+	}
+	if endpoints == nil && !cold {
+		// Older chat models such as gpt-4o-mini list no endpoints and are
+		// served by Chat Completions.
+		endpoints = []string{Chat}
 	}
 	var route Route
 	for _, endpoint := range []string{profile.Endpoint, Responses, Messages, Chat} {

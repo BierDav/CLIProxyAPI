@@ -251,7 +251,7 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 			return []string{homeModel}
 		}
 	}
-	requestedModel := RewriteModelForAuth(routeModel, auth)
+	requestedModel := m.rewriteModelForAuthChannel(routeModel, auth)
 	requestedModel = m.applyOAuthModelAlias(auth, requestedModel)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(auth, requestedModel); len(pool) > 0 {
 		if len(pool) == 1 {
@@ -295,7 +295,7 @@ func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string) string {
 			return route.SourceModelID
 		}
 	}
-	requestedModel := RewriteModelForAuth(routeModel, auth)
+	requestedModel := m.rewriteModelForAuthChannel(routeModel, auth)
 	if strings.TrimSpace(requestedModel) == "" {
 		requestedModel = strings.TrimSpace(routeModel)
 	}
@@ -535,7 +535,7 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 		}
 		return []string{result.UpstreamModel}, false, result, routing
 	}
-	requestedModel := RewriteModelForAuth(routeModel, auth)
+	requestedModel := m.rewriteModelForAuthChannel(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequestedWithRouting(routing, auth, requestedModel)
 	if aliasResult.ForceMapping && auth != nil && auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes[homeForceMappingAttributeKey]), "true") {
 		aliasResult.OriginalAlias = strings.TrimSpace(routeModel)

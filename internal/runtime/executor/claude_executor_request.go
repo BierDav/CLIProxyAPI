@@ -2079,6 +2079,7 @@ func applyClaudeHeadersWithDeviceProfile(
 func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	req = helps.WithInferenceEgress(req)
 	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
 	if compressedReq == nil {
 		return client.Do(req)

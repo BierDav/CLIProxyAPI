@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/mcpgateway"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
@@ -60,6 +61,8 @@ type Server struct {
 	codexLiveHandler *codexlive.Handler
 	museCodeHandler  *musecode.Handler
 	tunnelHub        *wstunnel.Hub
+	mcpGateway       *mcpgateway.Gateway
+	mcpPolicyMu      sync.Mutex
 
 	// cfg holds the current server configuration.
 	cfgMu sync.RWMutex
@@ -514,6 +517,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.tunnelHub != nil {
 		s.tunnelHub.Close()
 	}
+	s.closeMCPGateway()
 	if errCloseServer != nil {
 		return fmt.Errorf("failed to shutdown HTTP server: %v", errCloseServer)
 	}

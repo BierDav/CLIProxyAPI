@@ -121,7 +121,14 @@ func RequestJSON(ctx context.Context, client *http.Client, endpoint, bearer stri
 	}
 	if strings.HasSuffix(endpoint, "/models") || strings.HasSuffix(endpoint, "/meta") {
 		req.Header.Set("Editor-Version", CLIEditor)
-		req.Header.Set("Copilot-Integration-Id", "copilot-sdk")
+		integration := "copilot-sdk"
+		if strings.HasSuffix(endpoint, "/models") {
+			// Fork patch "copilot-plugin-parity": discover with the integration
+			// inference uses; the copilot-sdk directory omits models, such as
+			// gpt-5.4-nano, that it serves.
+			integration = "copilot-developer-cli"
+		}
+		req.Header.Set("Copilot-Integration-Id", integration)
 		req.Header.Set("X-GitHub-Api-Version", "2026-09-21")
 	}
 	return doJSON(client, req, out)

@@ -341,14 +341,17 @@ func TestCopilotPresetAndAccountIntersectionTracksCatalogReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.refreshModelRegistrationForAuth(a)
-	check(map[string]string{gpt: copilot.Chat, future: copilot.Messages})
+	// Account models without a preset are served too.
+	account := map[string]string{gpt: copilot.Chat, future: copilot.Messages, "account-only": copilot.Chat}
+	check(account)
 	if route, _ := a.CopilotCatalog.Route(gpt); route.Info.Thinking != nil || route.Info.ContextLength != 1234 || len(route.Info.SupportedInputModalities) != 1 || route.DefaultVerbosity != "" {
 		t.Fatal("preset overrode explicit account capabilities or endpoint")
 	}
+	// Presets only add CLI defaults; the account directory decides what is served.
 	publish([]*registry.ModelInfo{futureInfo, {ID: "account-only"}})
-	check(map[string]string{future: copilot.Messages, "account-only": copilot.Chat})
+	check(account)
 	publish([]*registry.ModelInfo{})
-	check(nil)
+	check(account)
 }
 
 func TestCopilotColdDiscoveryOutcomes(t *testing.T) {

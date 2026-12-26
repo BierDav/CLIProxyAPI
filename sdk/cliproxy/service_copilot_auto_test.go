@@ -82,11 +82,13 @@ func newCopilotAutoHarness(t *testing.T, handle func(http.ResponseWriter, copilo
 		}
 		switch req.URL.Path {
 		case "/models":
+			// Fork patch "copilot-plugin-parity" serves picker-hidden models, so an
+			// auto-only account disables them instead.
 			fmt.Fprint(w, `{"data":[
-				{"id":"gpt-4.1","supported_endpoints":["/chat/completions"],"model_picker_enabled":false},
-				{"id":"gpt-5.1-codex","supported_endpoints":["/responses"],"model_picker_enabled":false},
-				{"id":"claude-sonnet-4.6","supported_endpoints":["/v1/messages"],"billing":{"restricted_to":["pro_plus","business","enterprise","max"]},"model_picker_enabled":false},
-				{"id":"claude-sonnet-5","supported_endpoints":["/v1/messages","/chat/completions"],"billing":{"restricted_to":["pro","pro_plus","business","enterprise","max"]},"model_picker_enabled":false}
+				{"id":"gpt-4.1","supported_endpoints":["/chat/completions"],"model_picker_enabled":false,"policy":{"state":"disabled"}},
+				{"id":"gpt-5.1-codex","supported_endpoints":["/responses"],"model_picker_enabled":false,"policy":{"state":"disabled"}},
+				{"id":"claude-sonnet-4.6","supported_endpoints":["/v1/messages"],"billing":{"restricted_to":["pro_plus","business","enterprise","max"]},"model_picker_enabled":false,"policy":{"state":"disabled"}},
+				{"id":"claude-sonnet-5","supported_endpoints":["/v1/messages","/chat/completions"],"billing":{"restricted_to":["pro","pro_plus","business","enterprise","max"]},"model_picker_enabled":false,"policy":{"state":"disabled"}}
 			]}`)
 		case "/meta":
 			enabled := !strings.HasSuffix(req.Header.Get("Authorization"), "disabled")

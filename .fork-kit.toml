@@ -1,0 +1,130 @@
+# fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
+# upstream through one sync pull request. See docs/custom-fork.md.
+# The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
+# holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
+
+[upstream]
+url = "https://github.com/router-for-me/CLIProxyAPI.git"
+track = "branch:main"
+
+[fork]
+branch = "patched"
+
+[ledger]
+ignore = [".github/**", "docs/custom-fork.md"]
+
+[[patch]]
+id = "claude-refresh-journal"
+summary = "Journal Claude OAuth refresh grants so a rotated refresh token is never lost"
+paths = [
+  "internal/auth/claude/**",
+  "internal/auth/codex/refresh_journal.go",
+  "sdk/cliproxy/auth/conductor_refresh*.go",
+]
+tests = ["go test ./internal/auth/claude/... ./sdk/cliproxy/auth/..."]
+
+[[patch]]
+id = "copilot-plugin-parity"
+summary = "Copilot: serve every account chat model (picker-hidden and preset-less ones too), discover with the inference integration, and retry an explicit model GitHub refuses through a Copilot Fusion session"
+paths = [
+  "internal/auth/copilot/catalog.go",
+  "internal/auth/copilot/catalog_test.go",
+  "internal/auth/copilot/client.go",
+  "internal/auth/copilot/fusion.go",
+  "internal/auth/copilot/fusion_session.go",
+  "internal/runtime/executor/copilot_executor.go",
+  "internal/runtime/executor/copilot_executor_response.go",
+  "internal/runtime/executor/copilot_executor_fusion_test.go",
+  "internal/runtime/executor/copilot_executor_reasoning_context_test.go",
+  "internal/runtime/executor/helps/copilot_fusion_session*.go",
+  "sdk/cliproxy/copilot_catalogs_test.go",
+  "sdk/cliproxy/service_copilot_auto_test.go",
+]
+tests = ["go test ./internal/auth/copilot/... ./internal/runtime/executor/helps/... ./sdk/cliproxy/ && go test ./internal/runtime/executor/ -run Copilot"]
+
+[[patch]]
+id = "ha-inference-egress"
+summary = "Label direct Claude and Codex inference dials for the platform drain fence"
+paths = [
+  "internal/runtime/executor/claude_executor_request.go",
+  "internal/runtime/executor/codex_executor_request.go",
+  "internal/runtime/executor/codex_websockets_connection.go",
+  "internal/runtime/executor/codex_inference_dial_linux_test.go",
+  "internal/runtime/executor/helps/inference_dial*.go",
+  "internal/runtime/executor/helps/proxy_helpers.go",
+  "internal/runtime/executor/helps/utls_client.go",
+]
+tests = ["go test ./internal/runtime/executor/..."]
+
+[[patch]]
+id = "channel-model-prefix"
+summary = "Serve every OAuth account of codex, claude and antigravity under a shared channel prefix (codex/, claude/, agy/); an account prefix replaces it instead of stacking, and the credential listing returns the prefix for the panel"
+paths = [
+  "sdk/cliproxy/auth/channel_model_prefix*.go",
+  "sdk/cliproxy/auth/oauth_model_alias.go",
+  "sdk/cliproxy/channel_model_prefix*.go",
+  "sdk/cliproxy/antigravity_models.go",
+  "sdk/cliproxy/service_executors.go",
+  "sdk/cliproxy/service_models.go",
+  "internal/config/channel_model_prefix*.go",
+  "internal/config/parse.go",
+  "internal/watcher/config_reload.go",
+  "internal/api/handlers/management/auth_files.go",
+  "docs/channel-model-prefix.md",
+]
+tests = ["go test ./internal/config/ ./sdk/cliproxy/ ./sdk/cliproxy/auth/ -run 'ChannelModelPrefix|ApplyAuthModelPrefixes|TrimChannel'"]
+
+[[patch]]
+id = "management-panel"
+summary = "Download the management panel from the fork BierDav/Cli-Proxy-API-Management-Center (also when the configuration names upstream's panel)"
+paths = [
+  "internal/config/config_defaults.go",
+  "internal/config/parse.go",
+  "internal/managementasset/updater.go",
+  "config.example.yaml",
+]
+tests = ["go test ./internal/config/ -run UpstreamPanel"]
+
+[[patch]]
+id = "mcp-gateway"
+summary = "Serve a stateless MCP gateway at /mcp that aggregates upstream MCP servers and plugin servers behind client API keys"
+paths = [
+  "internal/mcpgateway/**",
+  "internal/api/server_mcp_gateway*.go",
+  "internal/api/server.go",
+  "internal/api/server_management.go",
+  "internal/api/server_middleware.go",
+  "internal/api/server_reload.go",
+  "internal/api/server_routes.go",
+  "internal/config/config.go",
+  "internal/config/config_v8.go",
+  "internal/config/mcp_gateway*.go",
+  "internal/config/parse.go",
+  "internal/api/handlers/management/config_v8*.go",
+  "internal/api/middleware/request_logging*.go",
+  "internal/logging/gin_logger*.go",
+  "config.example.yaml",
+  "docs/mcp-gateway.md",
+  "go.mod",
+  "go.sum",
+]
+tests = ["go test ./internal/mcpgateway/... ./internal/config/... && go test ./internal/api/ -run MCPGateway && go test ./internal/api/handlers/management/ -run LegacyMCPConnectors"]
+
+[[patch]]
+id = "plugin-mcp"
+summary = "Let ABI 1 plugins serve MCP servers through the MCP gateway (capabilities.mcp_servers, mcp.tools.list, mcp.tools.call)"
+paths = [
+  "sdk/pluginapi/mcp.go",
+  "sdk/pluginapi/types.go",
+  "sdk/pluginabi/mcp.go",
+  "internal/pluginhost/rpc_mcp*.go",
+  "internal/pluginhost/rpc_client.go",
+  "internal/pluginhost/rpc_schema.go",
+  "internal/pluginhost/host.go",
+  "internal/mcpgateway/plugins*.go",
+  "internal/mcpgateway/gateway.go",
+  "internal/api/server_mcp_gateway.go",
+  "internal/api/server_management.go",
+  "docs/mcp-gateway.md",
+]
+tests = ["go test ./internal/pluginhost/ -run 'MCP|Parity' && go test ./internal/mcpgateway/ -run Plugin"]

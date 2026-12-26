@@ -331,7 +331,11 @@ func (m *Manager) resolveOAuthModelAliasWithResult(auth *Auth, requestedModel st
 	if m != nil {
 		table, _ = m.oauthModelAlias.Load().(*OAuthModelAliasTable)
 	}
-	return table.Resolve(auth, requestedModel)
+	if result := table.Resolve(auth, requestedModel); result.UpstreamModel != "" || m == nil {
+		return result
+	}
+	// Fork patch "channel-model-prefix": "<channel>/<model>" resolves like <model>.
+	return m.resolveChannelPrefixedModel(auth, requestedModel)
 }
 
 // lookupExactOAuthModelAlias reads the configured entry without suffix fallback or inheritance.

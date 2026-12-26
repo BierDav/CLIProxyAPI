@@ -295,6 +295,9 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	if resp.Capabilities.ManagementAPI {
 		plugin.Capabilities.ManagementAPI = adapter
 	}
+	if servers := validMCPServers(id, resp.mcp.Capabilities.MCPServers); len(servers) > 0 {
+		plugin.Capabilities.MCPServer = rpcMCPServer{rpcPluginAdapter: adapter, servers: servers}
+	}
 	if resp.Capabilities.QuotaProvider {
 		if errContext := ctx.Err(); errContext != nil {
 			return pluginapi.Plugin{}, true, errContext
@@ -335,6 +338,7 @@ func callPluginLifecycleRegistration(ctx context.Context, client pluginClient, m
 		}
 		return zero, true, fmt.Errorf("decode plugin result %s: %w", method, errDecode)
 	}
+	out.mcp = decodeMCPRegistration(envelope.Result)
 	return out, true, nil
 }
 

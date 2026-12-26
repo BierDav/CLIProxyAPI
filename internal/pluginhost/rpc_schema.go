@@ -17,6 +17,9 @@ type rpcRegistration struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	Metadata      pluginapi.Metadata `json:"metadata"`
 	Capabilities  rpcCapabilities    `json:"capabilities"`
+	// mcp is the fork-only MCP server declaration of an ABI 1 plugin
+	// (rpc_mcp.go). Unexported, so neither JSON nor ABI 2 sees it.
+	mcp rpcMCPRegistration
 }
 
 type rpcCapabilities struct {
