@@ -17,17 +17,24 @@ func applyAuthModelPrefixes(models []*ModelInfo, auth *coreauth.Auth, cfg *confi
 	forceModelPrefix := cfg.ForceModelPrefixFor(auth.Provider)
 	channelPrefix := coreauth.ChannelModelPrefix(cfg, auth)
 	if channelPrefix == "" {
-		return applyModelPrefixes(models, auth.Prefix, forceModelPrefix)
+		// Without a channel prefix, the plain name is all that forcing drops.
+		return applyModelPrefixes(models, auth.Prefix, forceModelPrefix || plainNamesHidden(cfg))
 	}
-	return applyChannelModelPrefixes(models, strings.TrimSpace(auth.Prefix), channelPrefix, forceModelPrefix)
+	return applyChannelModelPrefixes(models, strings.TrimSpace(auth.Prefix), channelPrefix, forceModelPrefix, plainNamesHidden(cfg))
+}
+
+// plainNamesHidden reports whether prefixed-names-only is on.
+func plainNamesHidden(cfg *config.Config) bool {
+	return cfg != nil && cfg.PrefixedNamesOnly
 }
 
 // applyChannelModelPrefixes publishes every model as is, every upstream model
 // (not a configured alias) also as "<channel>/<model>", and, with an account
 // prefix, every model as "<account>/<model>", where a model that already
 // starts with "<channel>/" loses that part first. forceModelPrefix keeps an
-// account with a prefix out of the unprefixed and channel names.
-func applyChannelModelPrefixes(models []*ModelInfo, accountPrefix, channelPrefix string, forceModelPrefix bool) []*ModelInfo {
+// account with a prefix out of the unprefixed and channel names. hidePlain
+// drops only the unprefixed names; an alias without a prefixed copy stays.
+func applyChannelModelPrefixes(models []*ModelInfo, accountPrefix, channelPrefix string, forceModelPrefix, hidePlain bool) []*ModelInfo {
 	if len(models) == 0 {
 		return models
 	}
@@ -73,7 +80,10 @@ func applyChannelModelPrefixes(models []*ModelInfo, accountPrefix, channelPrefix
 			continue
 		}
 		rest, hasChannel := coreauth.TrimChannelModelPrefix(baseID, channelPrefix)
-		if unprefixed || strings.EqualFold(accountPrefix, baseID) {
+		prefixed := accountPrefix != "" || model.SourceModelID == ""
+		if hidePlain && !hasChannel && prefixed {
+			// Published below under its prefixes only.
+		} else if unprefixed || strings.EqualFold(accountPrefix, baseID) {
 			add(model, baseID)
 		}
 		if unprefixed && !hasChannel && model.SourceModelID == "" {

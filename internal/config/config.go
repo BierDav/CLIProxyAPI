@@ -77,6 +77,11 @@ type Config struct {
 	// provider (fork patch "channel-model-prefix").
 	AccountPrefixOnly []string `yaml:"account-prefix-only,omitempty" json:"account-prefix-only,omitempty"`
 
+	// PrefixedNamesOnly drops the plain name of every model that also has a
+	// prefixed one, "<account prefix>/<model>" or "<channel prefix>/<model>"
+	// (fork patch "channel-model-prefix").
+	PrefixedNamesOnly bool `yaml:"prefixed-names-only,omitempty" json:"prefixed-names-only,omitempty"`
+
 	// AuthDir is the directory where authentication token files are stored.
 	AuthDir string `yaml:"auth-dir" json:"-"`
 

@@ -130,3 +130,24 @@ func TestApplyAuthModelPrefixesAccountPrefixOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyAuthModelPrefixesPrefixedNamesOnly(t *testing.T) {
+	cfg := &config.Config{ChannelModelPrefix: config.DefaultChannelModelPrefix(), PrefixedNamesOnly: true}
+	for _, tt := range []struct {
+		name, provider, prefix, kind string
+		want                         []string
+	}{
+		{"account prefix", "codex", "codex-david", "oauth", []string{
+			"codex/gpt-6-sol", "codex-david/gpt-6-sol", "codex/gpt-6.1-sol", "codex-david/gpt-6.1-sol", "codex-david/gpt-6.1-sol-pin"}},
+		{"pool only", "codex", "", "oauth", []string{"codex/gpt-6-sol", "codex/gpt-6.1-sol", "gpt-6.1-sol-pin"}},
+		{"api key", "codex", "team", "apikey", []string{"team/gpt-6-sol", "team/codex/gpt-6.1-sol", "team/gpt-6.1-sol-pin"}},
+		{"no prefix at all", "codex", "", "apikey", []string{"gpt-6-sol", "codex/gpt-6.1-sol", "gpt-6.1-sol-pin"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &coreauth.Auth{Provider: tt.provider, Prefix: tt.prefix, Attributes: map[string]string{"auth_kind": tt.kind}}
+			if got := publishedIDs(applyAuthModelPrefixes(channelPrefixTestModels(), auth, cfg)); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("published %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
