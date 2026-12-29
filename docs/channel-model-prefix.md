@@ -49,6 +49,10 @@ With two Codex accounts, one with the prefix `codex-david`:
   as `(high)` are kept.
 - With `routing.force-model-prefix: true`, an account with its own prefix
   serves only `<account prefix>/<model>`, as before.
+- `account-prefix-only: [claude]` does the same for the listed providers only,
+  OAuth logins and API keys: `claude-opus-5-6` and `claude/claude-opus-5-6` are
+  unknown models, `claude-alex/claude-opus-5-6` works. An account without a
+  prefix keeps its plain and channel names.
 - The management panel names an account by its prefix (credential listing
   field `prefix`), on the credential card and on the quota page.
 

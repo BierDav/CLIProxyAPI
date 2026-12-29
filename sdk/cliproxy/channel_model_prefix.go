@@ -14,7 +14,7 @@ func applyAuthModelPrefixes(models []*ModelInfo, auth *coreauth.Auth, cfg *confi
 	if auth == nil {
 		return models
 	}
-	forceModelPrefix := cfg != nil && cfg.ForceModelPrefix
+	forceModelPrefix := cfg.ForceModelPrefixFor(auth.Provider)
 	channelPrefix := coreauth.ChannelModelPrefix(cfg, auth)
 	if channelPrefix == "" {
 		return applyModelPrefixes(models, auth.Prefix, forceModelPrefix)

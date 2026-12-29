@@ -58,7 +58,7 @@ tests = ["go test ./internal/runtime/executor/..."]
 
 [[patch]]
 id = "channel-model-prefix"
-summary = "Serve every OAuth account of codex, claude and antigravity under a shared channel prefix (codex/, claude/, agy/); an account prefix replaces it instead of stacking, and the credential listing returns the prefix for the panel"
+summary = "Serve every OAuth account of codex, claude and antigravity under a shared channel prefix (codex/, claude/, agy/); an account prefix replaces it instead of stacking, account-prefix-only leaves a provider's prefixed accounts just their own prefix, and the credential listing returns the prefix for the panel"
 paths = [
   "sdk/cliproxy/auth/channel_model_prefix*.go",
   "sdk/cliproxy/auth/oauth_model_alias.go",

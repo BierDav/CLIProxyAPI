@@ -39,3 +39,22 @@ func (c *Config) ChannelModelPrefixFor(channel string) string {
 	}
 	return c.ChannelModelPrefix[strings.ToLower(strings.TrimSpace(channel))]
 }
+
+// ForceModelPrefixFor reports whether accounts of provider that have a prefix
+// serve only prefixed names: always with force-model-prefix, otherwise for the
+// providers in account-prefix-only.
+func (c *Config) ForceModelPrefixFor(provider string) bool {
+	if c == nil {
+		return false
+	}
+	if c.ForceModelPrefix {
+		return true
+	}
+	provider = strings.TrimSpace(provider)
+	for _, name := range c.AccountPrefixOnly {
+		if provider != "" && strings.EqualFold(strings.TrimSpace(name), provider) {
+			return true
+		}
+	}
+	return false
+}
