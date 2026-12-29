@@ -142,6 +142,7 @@ type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
 
 type authSelectionEligibility struct {
+	subscriptions             subscriptionScope
 	decisions                 bool
 	requiredKind              string
 	credentialPolicy          string
@@ -202,6 +203,7 @@ func (m *Manager) HasImageGenerationEnabledOverride() bool {
 
 func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibility{
+		subscriptions:             selectedSubscriptionScope(ctx),
 		decisions:                 opts.SourceFormat == translator.FormatOpenAIDecisions,
 		disallowFreeAuth:          disallowFreeAuthFromMetadata(opts.Metadata),
 		requireImageGeneration:    requireImageGenerationFromMetadata(opts.Metadata),
@@ -226,6 +228,9 @@ func (e authSelectionEligibility) disallowsForImageGeneration(auth *Auth) bool {
 
 func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if !e.subscriptions.allows(auth) {
 		return false
 	}
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
@@ -2998,6 +3003,10 @@ func (m *Manager) SelectAuthByKind(ctx context.Context, provider, model, require
 	}
 
 	selectionCtx := withRequiredAuthKind(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), requiredKind)
+	// Codex Live selects OAuth directly, outside the inference methods.
+	if NativeSubscriptionsOnly() && provider == "codex" && requiredKind == AuthKindOAuth && !isNativeCodex(selectionCtx, opts.Headers) {
+		return nil, subscriptionDenied()
+	}
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
@@ -3024,6 +3033,10 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 		ctx = context.Background()
 	}
 	selectionCtx := withCredentialPolicy(m.withCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts), true, opts.Headers), policy)
+	// Alpha Search can also be backed by an explicitly enabled API key.
+	if NativeSubscriptionsOnly() && policy == CredentialPolicyCodexAlphaSearchV1 && !isNativeCodex(selectionCtx, opts.Headers) {
+		selectionCtx = context.WithValue(selectionCtx, subscriptionScopeKey{}, noSubscriptions)
+	}
 	selected, _, errPick := m.pickNextLegacy(selectionCtx, provider, model, opts, nil)
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)

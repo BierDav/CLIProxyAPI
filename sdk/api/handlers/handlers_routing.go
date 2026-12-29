@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"golang.org/x/net/context"
@@ -329,30 +330,8 @@ func (h *BaseAPIHandler) providersForExecution(modelName, originalRequestedModel
 	return providers, model, errMsg
 }
 
-// ResolveRequestedModelName resolves the special "auto" model name while respecting
-// Home-managed routing and any explicitly registered "auto" (or suffixed "auto(...)") route.
-func (h *BaseAPIHandler) ResolveRequestedModelName(modelName string) string {
-	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-		return modelName
-	}
-	initialSuffix := thinking.ParseSuffix(modelName)
-	if initialSuffix.ModelName != "auto" {
-		return modelName
-	}
-	if len(RegisteredModelProviders(modelName, initialSuffix.ModelName)) > 0 {
-		return modelName
-	}
-	resolvedBase := util.ResolveAutoModel(initialSuffix.ModelName)
-	if initialSuffix.HasSuffix {
-		return fmt.Sprintf("%s(%s)", resolvedBase, initialSuffix.RawSuffix)
-	}
-	return resolvedBase
-}
-
 func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowImageModel, allowSpeechModel bool) (providers []string, normalizedModel string, err *interfaces.ErrorMessage) {
-	resolvedModelName := h.ResolveRequestedModelName(modelName)
-
-	parsed := thinking.ParseSuffix(resolvedModelName)
+	parsed := thinking.ParseSuffix(modelName)
 	baseModel := strings.TrimSpace(parsed.ModelName)
 
 	if errMsg := h.validateImageOnlyModel(baseModel, allowImageModel); errMsg != nil {
@@ -363,10 +342,10 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	}
 
 	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
-		return []string{"home"}, resolvedModelName, nil
+		return []string{"home"}, modelName, nil
 	}
 
-	providers = RegisteredModelProviders(resolvedModelName, baseModel)
+	providers = RegisteredModelProviders(modelName, baseModel)
 
 	if len(providers) == 0 {
 		// The client asked for a model this proxy cannot route. Report it as a request
@@ -389,7 +368,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 
 	// The thinking suffix is preserved in the model name itself, so no
 	// metadata-based configuration passing is needed.
-	return providers, resolvedModelName, nil
+	return providers, modelName, nil
 }
 
 // RegisteredModelProviders resolves a model and its suffix-free base against
@@ -566,4 +545,19 @@ func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, mode
 		decision.Model = strings.TrimSpace(resp.TargetModel)
 	}
 	return decision
+}
+
+// Reject reserved routes before a plugin can claim them. The voice plugin
+// borrows Claude subscriptions directly and never enters the auth scheduler.
+func restrictedModelError(model string) *interfaces.ErrorMessage {
+	if !coreauth.NativeSubscriptionsOnly() {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(model)).ModelName)) {
+	case "auto":
+		return &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errors.New("auto selection is disabled, specify a model")}
+	case "claude-voice", "claude-voice/claude-voice":
+		return &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errors.New("Claude Voice is disabled by the subscription policy")}
+	}
+	return nil
 }

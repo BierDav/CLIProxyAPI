@@ -19,9 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -224,7 +222,7 @@ func writeCopilotAutoInference(w http.ResponseWriter, call copilotAutoCall) {
 	}
 }
 
-func TestCopilotAutoGlobalSelection(t *testing.T) {
+func TestCopilotDoesNotEnableGlobalSelection(t *testing.T) {
 	var selections, inferences atomic.Int32
 	h := newCopilotAutoHarness(t, func(w http.ResponseWriter, call copilotAutoCall) {
 		if call.path == "/auto" {
@@ -240,20 +238,8 @@ func TestCopilotAutoGlobalSelection(t *testing.T) {
 	})
 	account := h.addAccount("enabled")
 	out := h.request("/v1/chat/completions", account, "caller", "session", "", []byte(`{"model":"auto","messages":[{"role":"user","content":"hello"}]}`))
-	if out.Code != http.StatusOK || selections.Load() != 1 || inferences.Load() != 1 {
-		t.Fatalf("Auto-only account: HTTP %d, selections=%d inferences=%d", out.Code, selections.Load(), inferences.Load())
-	}
-
-	globalID := t.Name() + "-global"
-	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(globalID) })
-	for _, tc := range []struct {
-		created int64
-		want    string
-	}{{0, copilot.FusionStandardModel}, {1, "z-global-chat"}} {
-		GlobalModelRegistry().RegisterClient(globalID, "openai", []*registry.ModelInfo{{ID: "z-global-chat", Created: tc.created}})
-		if got := util.ResolveAutoModel("auto"); got != tc.want {
-			t.Fatalf("bare auto with z-global-chat created=%d chose %q, want %q", tc.created, got, tc.want)
-		}
+	if out.Code != http.StatusBadRequest || selections.Load() != 0 || inferences.Load() != 0 {
+		t.Fatalf("unregistered auto: HTTP %d, selections=%d inferences=%d", out.Code, selections.Load(), inferences.Load())
 	}
 }
 
