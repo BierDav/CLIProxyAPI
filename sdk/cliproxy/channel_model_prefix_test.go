@@ -108,3 +108,25 @@ func TestApplyAuthModelPrefixesOffWithoutConfig(t *testing.T) {
 		t.Fatalf("published %v, want %v", got, want)
 	}
 }
+
+func TestApplyAuthModelPrefixesAccountPrefixOnly(t *testing.T) {
+	models := []*ModelInfo{{ID: "claude-opus-5-6"}, {ID: "opus", SourceModelID: "claude-opus-5-6"}}
+	cfg := &config.Config{ChannelModelPrefix: config.DefaultChannelModelPrefix(), AccountPrefixOnly: []string{" Claude "}}
+	for _, tt := range []struct {
+		name, provider, prefix, kind string
+		want                         []string
+	}{
+		{"login", "claude", "claude-alex", "oauth", []string{"claude-alex/claude-opus-5-6", "claude-alex/opus"}},
+		{"api key", "claude", "claude-api-alex", "apikey", []string{"claude-api-alex/claude-opus-5-6", "claude-api-alex/opus"}},
+		{"login without prefix", "claude", "", "oauth", []string{"claude-opus-5-6", "claude/claude-opus-5-6", "opus"}},
+		{"other provider", "antigravity", "agy-1", "oauth", []string{
+			"claude-opus-5-6", "agy/claude-opus-5-6", "agy-1/claude-opus-5-6", "opus", "agy-1/opus"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &coreauth.Auth{Provider: tt.provider, Prefix: tt.prefix, Attributes: map[string]string{"auth_kind": tt.kind}}
+			if got := publishedIDs(applyAuthModelPrefixes(models, auth, cfg)); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("published %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

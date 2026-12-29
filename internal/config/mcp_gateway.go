@@ -9,7 +9,7 @@ import (
 
 // forkSharedRoots are fork-only root sections that keep their place in both the
 // legacy and the v8 layout, so a v8 configuration write keeps them.
-var forkSharedRoots = []string{"mcp-gateway", "channel-model-prefix"}
+var forkSharedRoots = []string{"mcp-gateway", "channel-model-prefix", "account-prefix-only"}
 
 // MCPGatewayConfig configures the MCP gateway served at /mcp. It aggregates
 // the tools of several upstream MCP servers behind the proxy's client API keys.
