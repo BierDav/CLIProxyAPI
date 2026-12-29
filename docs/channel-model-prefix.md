@@ -53,6 +53,9 @@ With two Codex accounts, one with the prefix `codex-david`:
   OAuth logins and API keys: `claude-opus-5-6` and `claude/claude-opus-5-6` are
   unknown models, `claude-alex/claude-opus-5-6` works. An account without a
   prefix keeps its plain and channel names.
+- `prefixed-names-only: true` drops the plain name of every model that has a
+  prefixed one, for every provider: `gpt-6.2-sol` is unknown, `codex/gpt-6.2-sol`
+  and `codex-david/gpt-6.2-sol` work. Models with only a plain name keep it.
 - The management panel names an account by its prefix (credential listing
   field `prefix`), on the credential card and on the quota page.
 
