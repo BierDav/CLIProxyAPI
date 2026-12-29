@@ -5,7 +5,6 @@ package registry
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 	"sort"
@@ -2520,52 +2519,6 @@ func (r *ModelRegistry) CleanupExpiredQuotas() {
 	if invalidated {
 		r.invalidateAvailableModelsCacheLocked()
 	}
-}
-
-// GetFirstAvailableModel returns the first available model for the given handler type.
-// It prioritizes models by their creation timestamp (newest first) and checks if they have
-// available clients that are not suspended or over quota.
-//
-// Parameters:
-//   - handlerType: The API handler type (e.g., "openai", "claude", "gemini")
-//
-// Returns:
-//   - string: The model ID of the first available model, or empty string if none available
-//   - error: An error if no models are available
-func (r *ModelRegistry) GetFirstAvailableModel(handlerType string) (string, error) {
-	// Get all available models while preserving canonical ID and creation timestamps
-	// across handler types (e.g., gemini uses "name" without "id" or "created", and
-	// claude formats "created_at" instead of numeric "created").
-	models := r.GetAvailableModelInfos()
-	if len(models) == 0 {
-		return "", fmt.Errorf("no models available for handler type: %s", handlerType)
-	}
-
-	// Sort models using a strict weak ordering: models with a creation timestamp
-	// sort before those without, then newest first, with lexicographical ID tie-breaking.
-	sort.Slice(models, func(i, j int) bool {
-		hasCreatedI := models[i].Created != 0
-		hasCreatedJ := models[j].Created != 0
-		if hasCreatedI != hasCreatedJ {
-			return hasCreatedI
-		}
-		if hasCreatedI && models[i].Created != models[j].Created {
-			return models[i].Created > models[j].Created
-		}
-		return models[i].ID < models[j].ID
-	})
-
-	// Find the first model with available clients
-	for _, model := range models {
-		if model.ID == "" {
-			continue
-		}
-		if count := r.GetModelCount(model.ID); count > 0 {
-			return model.ID, nil
-		}
-	}
-
-	return "", fmt.Errorf("no available clients for any model in handler type: %s", handlerType)
 }
 
 // GetModelsAndEpochForClient atomically returns the models registered for clientID along with the client's current registration epoch.
