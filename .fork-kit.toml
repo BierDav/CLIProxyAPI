@@ -133,3 +133,26 @@ tests = ["go test ./internal/pluginhost/ -run 'MCP|Parity' && go test ./internal
 id = "agent-guide"
 summary = "Route contributors to the fork's rules and task guides"
 paths = [".gitignore", "AGENTS.md", "docs/skill/**"]
+
+[[patch]]
+id = "native-subscriptions"
+summary = "Remove global auto selection and limit subscription inference to each provider's native client when CLIPROXY_NATIVE_SUBSCRIPTIONS_ONLY=1"
+paths = [
+  "internal/api/native_subscriptions_test.go",
+  "internal/registry/model_registry.go",
+  "internal/registry/model_registry_first_available_test.go",
+  "internal/util/provider.go",
+  "internal/util/provider_test.go",
+  "sdk/api/handlers/handlers_execution.go",
+  "sdk/api/handlers/handlers_request_details_test.go",
+  "sdk/api/handlers/handlers_routing.go",
+  "sdk/api/handlers/handlers_stream.go",
+  "sdk/api/handlers/openai/openai_responses_websocket.go",
+  "sdk/api/handlers/openai/openai_responses_websocket_auto_test.go",
+  "sdk/api/handlers/openai/openai_responses_websocket_session.go",
+  "sdk/cliproxy/auth/conductor_execution.go",
+  "sdk/cliproxy/auth/conductor_selection.go",
+  "sdk/cliproxy/auth/native_subscriptions.go",
+  "sdk/cliproxy/service_copilot_auto_test.go",
+]
+tests = ["go test ./internal/api ./internal/util ./internal/registry ./sdk/cliproxy/auth ./sdk/cliproxy ./sdk/api/handlers ./sdk/api/handlers/openai -run 'NativeSubscription|Auto'"]

@@ -84,11 +84,9 @@ func TestGetRequestDetails_PreservesSuffix(t *testing.T) {
 			wantErr:       true,
 		},
 		{
-			name:          "auto suffix resolved",
-			inputModel:    "auto(high)",
-			wantProviders: []string{"gemini"},
-			wantModel:     "gemini-2.5-pro(high)",
-			wantErr:       false,
+			name:       "auto with an effort cannot select another model",
+			inputModel: "auto(high)",
+			wantErr:    true,
 		},
 		{
 			name:          "special suffix none preserved",
@@ -384,7 +382,7 @@ func (e *explicitAutoStubExecutor) HttpRequest(_ context.Context, _ *coreauth.Au
 	return nil, nil
 }
 
-func TestGetRequestDetails_ExplicitAutoModelBeatsGlobalRegistry(t *testing.T) {
+func TestGetRequestDetails_AutoRequiresExplicitRegistration(t *testing.T) {
 	reg := registry.GetGlobalRegistry()
 	now := time.Now().Unix()
 	compatID := t.Name() + "-compat"
@@ -440,7 +438,7 @@ func TestGetRequestDetails_ExplicitAutoModelBeatsGlobalRegistry(t *testing.T) {
 	}
 
 	// When bare "auto" is absent but an exact suffixed "auto(medium)" is registered,
-	// the exact suffixed route is preserved while bare "auto" still falls back globally.
+	// the exact suffixed route is preserved and other requests must not pick a different model.
 	reg.UnregisterClient(compatID)
 	reg.RegisterClient(suffixedID, "openai-compatible-suffixed", []*registry.ModelInfo{
 		{ID: "auto(medium)", Created: now},
@@ -450,9 +448,11 @@ func TestGetRequestDetails_ExplicitAutoModelBeatsGlobalRegistry(t *testing.T) {
 	if errMsg != nil || !reflect.DeepEqual(providers, []string{"openai-compatible-suffixed"}) || model != "auto(medium)" {
 		t.Fatalf("getRequestDetails(auto(medium)) = (%v, %q, %+v), want ([openai-compatible-suffixed], auto(medium), nil)", providers, model, errMsg)
 	}
-	providers, model, errMsg = handler.getRequestDetails("auto")
-	if errMsg != nil || !reflect.DeepEqual(providers, []string{"gemini"}) || model != "gemini-2.5-pro-auto-test" {
-		t.Fatalf("getRequestDetails(auto) fallback = (%v, %q, %+v), want ([gemini], gemini-2.5-pro-auto-test, nil)", providers, model, errMsg)
+	for _, input := range []string{"auto", "auto(high)"} {
+		providers, model, errMsg = handler.getRequestDetails(input)
+		if len(providers) != 0 || model != "" || errMsg == nil || errMsg.StatusCode != http.StatusBadRequest {
+			t.Fatalf("unregistered %q must not select any provider: %v, %q, %+v", input, providers, model, errMsg)
+		}
 	}
 }
 
@@ -544,16 +544,13 @@ func TestExecuteWithAuthManager_OpenAICompatibilityAutoAlias(t *testing.T) {
 	}
 
 	// When only a prefixed route is published (as with prefix + force-model-prefix),
-	// bare "auto" must fall back to the global registry rather than failing.
+	// a bare request must never reach an unrelated provider.
 	reg.RegisterClient(compatAuthID, compatProvider, []*registry.ModelInfo{
 		{ID: "myrouter/auto", Created: now, Type: "openai-compatibility", OwnedBy: "myrouter"},
 	})
 	_, _, errMsg = handler.ExecuteWithAuthManager(context.Background(), "openai", "auto", body, "")
-	if errMsg != nil {
-		t.Fatalf("ExecuteWithAuthManager(auto) with prefixed-only compat error: %+v", errMsg)
-	}
-	if !reflect.DeepEqual(codexExec.models, []string{"gpt-newer-compat-test"}) {
-		t.Fatalf("codex executor models for prefixed-only fallback = %v, want [gpt-newer-compat-test]", codexExec.models)
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || len(codexExec.models) != 0 || len(compatExec.models) != 2 {
+		t.Fatalf("unregistered auto reached a provider: err=%+v codex=%v compat=%v", errMsg, codexExec.models, compatExec.models)
 	}
 
 	// Direct Name: "auto" (without alias) passes "auto" through to the downstream provider.

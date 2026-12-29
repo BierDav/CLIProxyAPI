@@ -68,8 +68,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAvailableAuthsForModel(mod
 	if h == nil || h.AuthManager == nil {
 		return nil, ""
 	}
-	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
-	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
+	providerSet, modelKey := responsesWebsocketProviderSetForModel(modelName)
 	if len(providerSet) == 0 {
 		return nil, modelKey
 	}
@@ -78,7 +77,7 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketAvailableAuthsForModel(mod
 	auths := h.AuthManager.List()
 	available := make([]*coreauth.Auth, 0, len(auths))
 	for _, auth := range auths {
-		if !h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now) {
+		if !h.responsesWebsocketAuthMatchesModel(auth, providerSet, modelName, modelKey, now) {
 			continue
 		}
 		available = append(available, auth)
@@ -155,17 +154,8 @@ func (h *OpenAIResponsesAPIHandler) responsesWebsocketPinnedAuthMatchesModel(aut
 		return strings.EqualFold(strings.TrimSpace(pinnedModelKey), strings.TrimSpace(modelKey)) &&
 			responsesWebsocketAuthAvailableForModel(auth, modelKey, now)
 	}
-	resolvedModelName := h.responsesWebsocketResolvedModelName(modelName)
-	providerSet, modelKey := responsesWebsocketProviderSetForModel(resolvedModelName)
-	return h.responsesWebsocketAuthMatchesModel(auth, providerSet, resolvedModelName, modelKey, now)
-}
-
-func (h *OpenAIResponsesAPIHandler) responsesWebsocketResolvedModelName(modelName string) string {
-	if h != nil && h.BaseAPIHandler != nil {
-		return h.ResolveRequestedModelName(modelName)
-	}
-	var base *handlers.BaseAPIHandler
-	return base.ResolveRequestedModelName(modelName)
+	providerSet, modelKey := responsesWebsocketProviderSetForModel(modelName)
+	return h.responsesWebsocketAuthMatchesModel(auth, providerSet, modelName, modelKey, now)
 }
 
 func responsesWebsocketProviderSetForModel(resolvedModelName string) (map[string]struct{}, string) {

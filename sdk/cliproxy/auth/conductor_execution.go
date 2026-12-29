@@ -480,6 +480,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	normalized := m.normalizeProviders(providers)
+	ctx, errScope := m.restrictSubscriptions(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
+	if errScope != nil {
+		return cliproxyexecutor.Response{}, errScope
+	}
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -683,6 +687,10 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	normalized := m.normalizeProviders(providers)
+	ctx, errScope := m.restrictSubscriptions(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
+	if errScope != nil {
+		return cliproxyexecutor.Response{}, errScope
+	}
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -780,6 +788,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
 	normalized := m.normalizeProviders(providers)
+	ctx, errScope := m.restrictSubscriptions(ctx, normalized, authSelectionModelFromOptions(opts, req.Model), opts)
+	if errScope != nil {
+		return nil, errScope
+	}
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -1577,6 +1589,9 @@ func antigravityScrubbingExecutorForRequest(executor ProviderExecutor, opts clip
 
 // prepareRequestAfterAuth plans the upstream route before passing its format to the optional interceptor.
 func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, requestedModel string) (cliproxyexecutor.Request, cliproxyexecutor.Options, error) {
+	if auth != nil && !selectedSubscriptionScope(ctx).allows(auth) {
+		return req, opts, subscriptionDenied()
+	}
 	scrubExec := antigravityScrubbingExecutorForRequest(executor, opts)
 	if errOwnership := verifyAntigravityRequestCredentialForExecutor(ctx, provider, scrubExec, auth, false); errOwnership != nil {
 		return req, opts, errOwnership
