@@ -493,3 +493,40 @@ func TestGatewayStdioUpstream(t *testing.T) {
 		t.Fatalf("local__echo = %q (isError %v)", text, isErr)
 	}
 }
+
+func TestDeferredDiscoveryAndCalls(t *testing.T) {
+	alpha := startHTTPUpstream(t, "alpha")
+	beta := startHTTPUpstream(t, "beta")
+	cfg := httpUpstreamConfig("alpha", alpha.http.URL)
+	cfg.IncludeTools = []string{"echo"}
+	g := newTestGateway(config.MCPGatewayConfig{Enabled: true, Upstreams: []config.MCPGatewayUpstream{cfg, httpUpstreamConfig("beta", beta.http.URL)}, Keys: []config.MCPGatewayKeyAccess{{APIKey: "one", Upstreams: []string{"alpha"}}, {APIKey: "none"}}})
+	url := startGateway(t, g).URL + "?tools=deferred"
+	session := connectClient(t, url, "one")
+	if got := toolNames(t, session); !slices.Equal(got, []string{invokeName, discoverName}) {
+		t.Fatal(got)
+	}
+	if got := toolNames(t, connectClient(t, url, "none")); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if text, _ := callText(t, session, discoverName, map[string]any{}); text != "alpha" {
+		t.Fatal(text)
+	}
+	if text, _ := callText(t, session, discoverName, map[string]any{"service": "alpha"}); text != "alpha__echo" {
+		t.Fatal(text)
+	}
+	if text, _ := callText(t, session, discoverName, map[string]any{"name": "alpha__echo"}); !strings.Contains(text, "inputSchema") {
+		t.Fatal(text)
+	}
+	args := map[string]any{"name": "alpha__echo", "arguments": map[string]string{"message": "ok"}}
+	if text, _ := callText(t, session, invokeName, args); text != "alpha:ok" {
+		t.Fatal(text)
+	}
+	for _, name := range []string{"beta__echo", "alpha__block", invokeName} {
+		args["name"] = name
+		for _, method := range []string{discoverName, invokeName} {
+			if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: method, Arguments: args}); err == nil {
+				t.Fatalf("%s allowed %s", method, name)
+			}
+		}
+	}
+}

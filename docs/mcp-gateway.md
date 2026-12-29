@@ -216,6 +216,15 @@ response that hands out the URL, like every other tool result. The plugin's
 `headers`, except `User-Agent`, never follow a redirect to another origin. Only plugins can do this; the entry has no effect
 in the result of a configured upstream.
 
+### Discover tools on demand
+
+Connect to `/mcp?tools=deferred` to list only the gateway helpers. Call
+`gateway__discover` with no arguments for service names, with `service`
+for that service's tool names, or with a full `name` for one schema.
+Pass that `name` and an `arguments` object to `gateway__call`. The usual
+key permissions, tool filters, upload references and call handling apply.
+Clients using `/mcp` still receive the full tool list.
+
 ## Plugin servers
 
 Plugins can serve MCP servers too (fork patch "plugin-mcp"). Each server a
