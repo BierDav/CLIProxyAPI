@@ -261,6 +261,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request, principal Pr
 func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 	principal, _ := r.Context().Value(principalKey{}).(Principal)
 	gen := g.current()
+	deferred := r.URL.Query().Get("tools") == "deferred"
 	server := mcp.NewServer(&mcp.Implementation{Name: "cliproxy-mcp-gateway", Version: "1"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
@@ -268,6 +269,9 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {
 			case "tools/list":
+				if deferred && len(gen.allowedUpstreams(principal)) > 0 {
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{discoverTool, invokeTool, uploadTool}, Cacheable: mcp.Cacheable{CacheScope: "private"}}, nil
+				}
 				result := listTools(ctx, gen, principal)
 				// Refs only help with tools the key may call.
 				if len(gen.allowedUpstreams(principal)) > 0 {
@@ -288,6 +292,16 @@ func (g *Gateway) serverFor(r *http.Request) *mcp.Server {
 				// Expand refs only for calls the key may make; callTool
 				// rejects the others.
 				params := *call.Params
+				if deferred && len(gen.allowedUpstreams(principal)) > 0 {
+					switch params.Name {
+					case discoverName:
+						return discover(ctx, gen, principal, params.Arguments)
+					case invokeName:
+						if err := unwrapInvocation(&params); err != nil {
+							return nil, err
+						}
+					}
+				}
 				fromPlugin := false
 				if upstreamName, _ := splitToolName(params.Name); upstreamName != "" {
 					if e, allowed := gen.lookupUpstream(principal, upstreamName); allowed {

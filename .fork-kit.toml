@@ -128,3 +128,8 @@ paths = [
   "docs/mcp-gateway.md",
 ]
 tests = ["go test ./internal/pluginhost/ -run 'MCP|Parity' && go test ./internal/mcpgateway/ -run Plugin"]
+
+[[patch]]
+id = "agent-guide"
+summary = "Route contributors to the fork's rules and task guides"
+paths = [".gitignore", "AGENTS.md", "docs/skill/**"]
