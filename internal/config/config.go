@@ -72,6 +72,11 @@ type Config struct {
 	// without it gets DefaultChannelModelPrefix.
 	ChannelModelPrefix map[string]string `yaml:"channel-model-prefix,omitempty" json:"channel-model-prefix,omitempty"`
 
+	// AccountPrefixOnly lists providers whose accounts with a prefix serve only
+	// "<account prefix>/<model>", like force-model-prefix does for every
+	// provider (fork patch "channel-model-prefix").
+	AccountPrefixOnly []string `yaml:"account-prefix-only,omitempty" json:"account-prefix-only,omitempty"`
+
 	// AuthDir is the directory where authentication token files are stored.
 	AuthDir string `yaml:"auth-dir" json:"-"`
 
