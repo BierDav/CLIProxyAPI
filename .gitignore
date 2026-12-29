@@ -30,6 +30,7 @@ auths/*
 
 # Documentation
 docs/*
+!docs/skill/
 !docs/codex-persistent.md
 !docs/management-api-v8.md
 !docs/websocket-tunnel.md
